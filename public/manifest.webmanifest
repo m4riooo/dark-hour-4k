@@ -1,0 +1,18 @@
+{
+  "name": "Dark Hour 4K Beat",
+  "short_name": "Dark Hour 4K",
+  "description": "Jogo de ritmo 4K com gerador automático de beatmaps para PC e iPhone",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#040b1e",
+  "theme_color": "#00e5ff",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

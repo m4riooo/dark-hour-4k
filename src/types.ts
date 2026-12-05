@@ -1,0 +1,57 @@
+export type Difficulty = 'normal' | 'hard' | 'merciless';
+export type NoteType = 'tap' | 'hold' | 'shift' | 'theurgy';
+export type Judgment = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS';
+export type HitSoundMode = 'soft' | 'crisp' | 'off';
+
+export interface BeatNote {
+  id: string;
+  timeMs: number;
+  lane: 0 | 1 | 2 | 3;
+  type: NoteType;
+  durationMs?: number;
+}
+
+export interface RuntimeNote extends BeatNote {
+  hit?: boolean;
+  missed?: boolean;
+  holding?: boolean;
+  holdCompleted?: boolean;
+  lastTickMs?: number;
+}
+
+export interface SongTrack {
+  id: string;
+  title: string;
+  subtitle: string;
+  artist: string;
+  bpm: number;
+  durationSec: number;
+  previewStartSec?: number;
+  chartVersion?: number;
+  isCustom: boolean;
+  accentColor: string;
+  secondaryColor: string;
+  synthPreset?: 'ambush' | 'moonlight' | 'tartarus';
+  charts: Record<Difficulty, BeatNote[]>;
+}
+
+export interface PlayResult {
+  song: SongTrack;
+  difficulty: Difficulty;
+  score: number;
+  maxCombo: number;
+  counts: Record<Judgment, number>;
+  accuracy: number;
+  rank: 'S+' | 'S' | 'A' | 'B' | 'C';
+  theurgiesTriggered: number;
+  shiftsTriggered: number;
+}
+
+export interface UserSettings {
+  audioOffsetMs: number;
+  noteSpeed: number;
+  musicVolume: number;
+  sfxVolume: number;
+  hitSoundMode: HitSoundMode;
+  showTouchHints: boolean;
+}

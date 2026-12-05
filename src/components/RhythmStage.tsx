@@ -1,0 +1,1083 @@
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { Pause, Play, RotateCcw, LogOut } from 'lucide-react';
+import {
+  Difficulty,
+  Judgment,
+  PlayResult,
+  RuntimeNote,
+  SongTrack,
+  UserSettings,
+} from '../types';
+import { audioEngine } from '../audio/audioEngine';
+import {
+  createScreenShatterShards,
+  drawAllOutAttackFinale,
+  drawCutInBanner,
+  drawTartarusClockworkBg,
+  GlassShard,
+  updateAndDrawGlassShards,
+} from '../graphics/p3rVisuals';
+
+interface RhythmStageProps {
+  song: SongTrack;
+  difficulty: Difficulty;
+  settings: UserSettings;
+  onFinish: (result: PlayResult) => void;
+  onToggleHitSound: () => void;
+  onExit: () => void;
+}
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: string;
+  alpha: number;
+  rot: number;
+  vRot: number;
+  shard?: boolean;
+}
+
+interface TouchRipple {
+  x: number;
+  y: number;
+  color: string;
+  age: number;
+}
+
+interface FloatingJudge {
+  text: string;
+  subText?: string;
+  color: string;
+  x: number;
+  y: number;
+  age: number;
+}
+
+interface CutInBanner {
+  title: string;
+  subtitle: string;
+  color: string;
+  big: boolean;
+  timer: number;
+  maxTimer: number;
+}
+
+const PERFECT_WIN = 50;
+const GREAT_WIN = 98;
+const GOOD_WIN = 142;
+const MISS_AFTER = 155;
+const THEURGY_DURATION_MS = 8000;
+const ONE_MORE_DURATION_MS = 4500;
+const ACCENT = '#00e5ff';
+
+const LANE_COLORS = ['#00e5ff', '#84ff9f', '#84ff9f', '#00e5ff'] as const;
+
+function getHighwayGeometry(w: number, h: number, isTouchDevice: boolean) {
+  const topW = isTouchDevice ? Math.min(w * 0.34, 300) : Math.min(w * 0.26, 240);
+  const botW = isTouchDevice ? w * 0.8 : Math.min(w * 0.58, 540);
+  const topY = h * 0.12;
+  const judgeY = isTouchDevice ? h * 0.76 : h * 0.82;
+  const centerX = w * 0.5;
+  const div1 = centerX - botW * 0.25;
+  const div2 = centerX;
+  const div3 = centerX + botW * 0.25;
+  return { topW, botW, topY, judgeY, centerX, div1, div2, div3 };
+}
+
+function detectTouch(): boolean {
+  return typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+}
+
+function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
+  return {
+    notes,
+    firstActiveIdx: 0,
+    smoothTimeMs: 0,
+    clockInitialized: false,
+    score: 0,
+    lastFormattedScoreVal: -1,
+    lastFormattedScoreStr: '0000000',
+    combo: 0,
+    maxCombo: 0,
+    hp: 100,
+    theurgy: 20,
+    theurgyActiveUntilMs: 0,
+    oneMoreUntilMs: 0,
+    theurgiesTriggered: 0,
+    shiftsTriggered: 0,
+    counts: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 } as Record<Judgment, number>,
+    lanePressed: [false, false, false, false],
+    isTouchMode,
+    particles: [] as Particle[],
+    glassShards: [] as GlassShard[],
+    touchRipples: [] as TouchRipple[],
+    judges: [] as FloatingJudge[],
+    cutIn: null as CutInBanner | null,
+    finaleActive: false,
+    finaleTimer: 0,
+    pendingResult: null as PlayResult | null,
+    finished: false,
+    paused: false,
+  };
+}
+
+export const RhythmStage: React.FC<RhythmStageProps> = ({
+  song,
+  difficulty,
+  settings,
+  onFinish,
+  onToggleHitSound,
+  onExit,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [isPaused, setIsPaused] = useState(false);
+  const [loadingAudio, setLoadingAudio] = useState(true);
+
+  const stateRef = useRef(createInitialState([], detectTouch()));
+  const loadingAudioRef = useRef(true);
+  loadingAudioRef.current = loadingAudio;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const spawnParticles = useCallback(
+    (x: number, y: number, color: string, count = 14, shard = false) => {
+      const arr = stateRef.current.particles;
+      for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = (shard ? 4.5 : 2.5) + Math.random() * (shard ? 9 : 5.5);
+        arr.push({
+          x,
+          y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - (shard ? 1.5 : 0.5),
+          size: shard ? 7 + Math.random() * 11 : 3 + Math.random() * 5,
+          color,
+          alpha: 1,
+          rot: Math.random() * Math.PI,
+          vRot: (Math.random() - 0.5) * 0.28,
+          shard,
+        });
+      }
+      if (arr.length > 200) arr.splice(0, arr.length - 200);
+    },
+    []
+  );
+
+  const triggerShatterBurst = useCallback((color: string, count = 24) => {
+    const canvas = canvasRef.current;
+    const w = canvas ? canvas.clientWidth : 844;
+    const h = canvas ? canvas.clientHeight : 390;
+    stateRef.current.glassShards.push(...createScreenShatterShards(w, h, color, count));
+  }, []);
+
+  const triggerCutIn = useCallback(
+    (title: string, subtitle: string, color: string, big = false, dur = 1.5) => {
+      stateRef.current.cutIn = { title, subtitle, color, big, timer: dur, maxTimer: dur };
+    },
+    []
+  );
+
+  /** Fires automatically the moment the gauge reaches 100% — no button to reach for. */
+  const activateTheurgy = useCallback(
+    (nowMs: number) => {
+      const st = stateRef.current;
+      st.theurgy = 0;
+      st.theurgyActiveUntilMs = nowMs + THEURGY_DURATION_MS;
+      st.theurgiesTriggered += 1;
+      st.hp = Math.min(100, st.hp + 20);
+      audioEngine.playGlassShatterAndTheurgy();
+      triggerShatterBurst('#ffe047', 34);
+      triggerCutIn('THEURGY // ALL-OUT x2!', 'Pontuação em dobro por 8 segundos', '#ffe047', true, 2.0);
+    },
+    [triggerCutIn, triggerShatterBurst]
+  );
+
+  const applyJudgment = useCallback(
+    (judgment: Judgment, note: RuntimeNote, hitX: number, hitY: number, nowMs: number) => {
+      const st = stateRef.current;
+      st.counts[judgment] += 1;
+
+      if (judgment === 'MISS') {
+        st.combo = 0;
+        st.hp = Math.max(5, st.hp - 8);
+        audioEngine.playHitSfx('MISS');
+        st.judges.push({ text: 'MISS', color: '#ff4d6d', x: hitX, y: hitY - 22, age: 0 });
+        return;
+      }
+
+      st.combo += 1;
+      if (st.combo > st.maxCombo) st.maxCombo = st.combo;
+
+      const isFever = nowMs < st.theurgyActiveUntilMs;
+      const isOneMore = nowMs < st.oneMoreUntilMs;
+      const base = judgment === 'PERFECT' ? 1000 : judgment === 'GREAT' ? 700 : 350;
+      const comboMult = 1 + Math.min(1.5, Math.floor(st.combo / 10) * 0.1);
+      const feverMult = isFever ? 2.0 : isOneMore ? 1.35 : 1.0;
+      st.score += Math.round(base * comboMult * feverMult);
+
+      if (!isFever) {
+        const gain = judgment === 'PERFECT' ? 5 : judgment === 'GREAT' ? 3.2 : 1.5;
+        const special = note.type === 'theurgy' ? 25 : note.type === 'shift' ? 8 : 0;
+        st.theurgy = Math.min(100, st.theurgy + gain + special);
+      }
+
+      if (note.type === 'shift') {
+        st.shiftsTriggered += 1;
+        st.oneMoreUntilMs = nowMs + ONE_MORE_DURATION_MS;
+        audioEngine.playGlassShatterAndTheurgy();
+        triggerShatterBurst('#84ff9f', 18);
+        triggerCutIn('1 MORE!', 'Bônus de pontuação x1.35', '#84ff9f', false, 1.3);
+      } else {
+        audioEngine.playHitSfx(judgment, note.type !== 'tap');
+      }
+
+      const jColor =
+        judgment === 'PERFECT' ? '#00e5ff' : judgment === 'GREAT' ? '#84ff9f' : '#fde047';
+      const subLabel = isFever
+        ? 'ALL-OUT x2!'
+        : note.type === 'shift'
+        ? 'SHIFT!'
+        : judgment === 'PERFECT' && st.combo % 10 === 0
+        ? 'CRITICAL!'
+        : undefined;
+
+      st.judges.push({
+        text: judgment === 'PERFECT' ? 'PERFECT!!' : judgment === 'GREAT' ? 'GREAT' : 'GOOD',
+        subText: subLabel,
+        color: jColor,
+        x: hitX,
+        y: hitY - 26,
+        age: 0,
+      });
+
+      spawnParticles(hitX, hitY, jColor, judgment === 'PERFECT' ? 16 : 9, note.type !== 'tap');
+    },
+    [spawnParticles, triggerCutIn, triggerShatterBurst]
+  );
+
+  const completeAndProceedToResults = useCallback(() => {
+    const st = stateRef.current;
+    if (!st.pendingResult || st.finished) return;
+    st.finished = true;
+    st.finaleActive = false;
+    onFinish(st.pendingResult);
+  }, [onFinish]);
+
+  const finishSong = useCallback(() => {
+    const st = stateRef.current;
+    if (st.finished || st.finaleActive) return;
+    audioEngine.stopSong();
+
+    const total = st.counts.PERFECT + st.counts.GREAT + st.counts.GOOD + st.counts.MISS || 1;
+    const weighted = st.counts.PERFECT + st.counts.GREAT * 0.78 + st.counts.GOOD * 0.45;
+    const accuracy = Math.round((weighted / total) * 1000) / 10;
+    const rank: PlayResult['rank'] =
+      accuracy >= 96 && st.counts.MISS === 0
+        ? 'S+'
+        : accuracy >= 90
+        ? 'S'
+        : accuracy >= 80
+        ? 'A'
+        : accuracy >= 68
+        ? 'B'
+        : 'C';
+
+    st.pendingResult = {
+      song,
+      difficulty,
+      score: st.score + (accuracy >= 75 ? 15000 : 5000),
+      maxCombo: st.maxCombo,
+      counts: { ...st.counts },
+      accuracy,
+      rank,
+      theurgiesTriggered: st.theurgiesTriggered,
+      shiftsTriggered: st.shiftsTriggered,
+    };
+
+    audioEngine.playGlassShatterAndTheurgy();
+    triggerShatterBurst(ACCENT, 36);
+    st.finaleActive = true;
+    st.finaleTimer = 0;
+  }, [difficulty, song, triggerShatterBurst]);
+
+  const handleLanePress = useCallback(
+    (lane: 0 | 1 | 2 | 3) => {
+      const st = stateRef.current;
+      if (st.finaleActive) {
+        if (st.finaleTimer > 0.45) completeAndProceedToResults();
+        return;
+      }
+      if (st.paused || st.finished || loadingAudio) return;
+
+      st.lanePressed[lane] = true;
+      const nowMs = audioEngine.getCurrentTimeMs() - settings.audioOffsetMs;
+
+      let candidate: RuntimeNote | null = null;
+      let bestAbs = Infinity;
+      for (const n of st.notes) {
+        if (n.hit || n.missed || n.lane !== lane) continue;
+        const diff = Math.abs(n.timeMs - nowMs);
+        if (diff <= GOOD_WIN && diff < bestAbs) {
+          bestAbs = diff;
+          candidate = n;
+        }
+      }
+
+      const canvas = canvasRef.current;
+      const geo = getHighwayGeometry(
+        canvas ? canvas.clientWidth : 844,
+        canvas ? canvas.clientHeight : 390,
+        st.isTouchMode
+      );
+      const hitX = geo.centerX - geo.botW / 2 + (geo.botW / 4) * (lane + 0.5);
+      const hitY = geo.judgeY;
+
+      if (candidate) {
+        candidate.hit = true;
+        if (candidate.type === 'hold' && candidate.durationMs) {
+          candidate.holding = true;
+          candidate.lastTickMs = nowMs;
+        }
+        const j: Judgment =
+          bestAbs <= PERFECT_WIN ? 'PERFECT' : bestAbs <= GREAT_WIN ? 'GREAT' : 'GOOD';
+        applyJudgment(j, candidate, hitX, hitY, nowMs);
+      } else {
+        spawnParticles(hitX, hitY, 'rgba(0,229,255,0.35)', 3, false);
+      }
+    },
+    [applyJudgment, completeAndProceedToResults, loadingAudio, settings.audioOffsetMs, spawnParticles]
+  );
+
+  const releaseLane = useCallback((lane: number) => {
+    const st = stateRef.current;
+    st.lanePressed[lane] = false;
+    for (const n of st.notes) {
+      if (n.holding && n.lane === lane) n.holding = false;
+    }
+  }, []);
+
+  const startNewRun = useCallback(async () => {
+    setLoadingAudio(true);
+    setIsPaused(false);
+
+    const chartSource = song.charts[difficulty] || song.charts.normal;
+    const wasTouch = stateRef.current.isTouchMode || detectTouch();
+    const st = createInitialState(chartSource.map((n) => ({ ...n })), wasTouch);
+    st.cutIn = {
+      title: 'DARK HOUR // START',
+      subtitle: `${song.title} — ${difficulty.toUpperCase()}`,
+      color: ACCENT,
+      big: false,
+      timer: 1.8,
+      maxTimer: 1.8,
+    };
+    stateRef.current = st;
+
+    try {
+      await audioEngine.playSong(song, 0, () => finishSong());
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingAudio(false);
+    }
+  }, [difficulty, finishSong, song]);
+
+  useEffect(() => {
+    startNewRun();
+    return () => audioEngine.stopSong();
+  }, [startNewRun]);
+
+  const togglePause = useCallback(() => {
+    const st = stateRef.current;
+    if (st.finished || st.finaleActive) return;
+    if (!st.paused) {
+      st.paused = true;
+      audioEngine.pauseSong();
+      setIsPaused(true);
+    } else {
+      st.paused = false;
+      audioEngine.resumeSong();
+      setIsPaused(false);
+    }
+  }, []);
+
+  // PC keyboard: D F J K
+  useEffect(() => {
+    const keyToLane = (code: string): 0 | 1 | 2 | 3 | null => {
+      if (code === 'KeyD') return 0;
+      if (code === 'KeyF') return 1;
+      if (code === 'KeyJ') return 2;
+      if (code === 'KeyK') return 3;
+      return null;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (stateRef.current.finaleActive) {
+        if (stateRef.current.finaleTimer > 0.45) completeAndProceedToResults();
+        return;
+      }
+      if (e.code === 'Escape') {
+        togglePause();
+        return;
+      }
+      const lane = keyToLane(e.code);
+      if (lane !== null) {
+        e.preventDefault();
+        stateRef.current.isTouchMode = false;
+        handleLanePress(lane);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      const lane = keyToLane(e.code);
+      if (lane !== null) releaseLane(lane);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [completeAndProceedToResults, handleLanePress, releaseLane, togglePause]);
+
+  // iPhone multi-touch, mapped 1:1 to the visible pads
+  const activeTouchesRef = useRef<Map<number, 0 | 1 | 2 | 3>>(new Map());
+
+  const computeTouchLane = (clientX: number, rect: DOMRect): 0 | 1 | 2 | 3 => {
+    const localX = clientX - rect.left;
+    const geo = getHighwayGeometry(rect.width, rect.height, true);
+    if (localX < geo.div1) return 0;
+    if (localX < geo.div2) return 1;
+    if (localX < geo.div3) return 2;
+    return 3;
+  };
+
+  const syncTouchedLanes = () => {
+    const st = stateRef.current;
+    const held = [false, false, false, false];
+    activeTouchesRef.current.forEach((ln) => (held[ln] = true));
+    for (let c = 0; c < 4; c++) {
+      if (st.lanePressed[c] && !held[c]) releaseLane(c);
+      else st.lanePressed[c] = held[c];
+    }
+  };
+
+  const onCanvasTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    audioEngine.unlockOnUserGesture();
+    stateRef.current.isTouchMode = true;
+
+    if (stateRef.current.finaleActive) {
+      if (stateRef.current.finaleTimer > 0.45) completeAndProceedToResults();
+      return;
+    }
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      const lane = computeTouchLane(t.clientX, rect);
+      activeTouchesRef.current.set(t.identifier, lane);
+      stateRef.current.touchRipples.push({
+        x: t.clientX - rect.left,
+        y: t.clientY - rect.top,
+        color: LANE_COLORS[lane],
+        age: 0,
+      });
+      handleLanePress(lane);
+    }
+  };
+
+  const onCanvasTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    let changed = false;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      const prev = activeTouchesRef.current.get(t.identifier);
+      if (prev === undefined) continue;
+      const next = computeTouchLane(t.clientX, rect);
+      if (next !== prev) {
+        activeTouchesRef.current.set(t.identifier, next);
+        changed = true;
+      }
+    }
+    if (changed) syncTouchedLanes();
+  };
+
+  const onCanvasTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      activeTouchesRef.current.delete(e.changedTouches[i].identifier);
+    }
+    syncTouchedLanes();
+  };
+
+  // Main render & logic loop (never recreated when loadingAudio changes -> zero startup stutter!)
+  useEffect(() => {
+    let rafId = 0;
+    let lastFrameTime = performance.now();
+
+    // Cached gradients (rebuilt only on canvas resize)
+    let cachedW = 0;
+    let cachedH = 0;
+    let bgGradNormal: CanvasGradient | null = null;
+    let bgGradFever: CanvasGradient | null = null;
+    let moonGlowGrad: CanvasGradient | null = null;
+    let beamCyan: CanvasGradient | null = null;
+    let beamGreen: CanvasGradient | null = null;
+
+    const render = (nowPerf: number) => {
+      const rawDt = (nowPerf - lastFrameTime) / 1000;
+      const dt = Math.min(0.05, Math.max(0.0005, rawDt));
+      lastFrameTime = nowPerf;
+
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        rafId = requestAnimationFrame(render);
+        return;
+      }
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return;
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+
+      const st = stateRef.current;
+      const cfg = settingsRef.current;
+      const isLoading = loadingAudioRef.current;
+      const geo = getHighwayGeometry(w, h, st.isTouchMode);
+      const { topW, botW, topY, judgeY, centerX, div1, div2, div3 } = geo;
+
+      if (w !== cachedW || h !== cachedH) {
+        cachedW = w;
+        cachedH = h;
+        bgGradNormal = ctx.createLinearGradient(0, 0, w, h);
+        bgGradNormal.addColorStop(0, '#020716');
+        bgGradNormal.addColorStop(0.55, '#06193e');
+        bgGradNormal.addColorStop(1, '#03112b');
+
+        bgGradFever = ctx.createLinearGradient(0, 0, w, h);
+        bgGradFever.addColorStop(0, '#071c44');
+        bgGradFever.addColorStop(0.5, '#0c356a');
+        bgGradFever.addColorStop(1, '#1d1038');
+
+        const moonR = Math.min(w, h) * 0.16;
+        moonGlowGrad = ctx.createRadialGradient(0, 0, moonR * 0.2, 0, 0, moonR * 1.45);
+        moonGlowGrad.addColorStop(0, '#caffbf');
+        moonGlowGrad.addColorStop(0.55, '#84ff9f');
+        moonGlowGrad.addColorStop(1, 'rgba(0, 229, 255, 0)');
+
+        beamCyan = ctx.createLinearGradient(0, topY, 0, judgeY);
+        beamCyan.addColorStop(0, 'rgba(0, 229, 255, 0)');
+        beamCyan.addColorStop(1, 'rgba(0, 229, 255, 0.38)');
+
+        beamGreen = ctx.createLinearGradient(0, topY, 0, judgeY);
+        beamGreen.addColorStop(0, 'rgba(0, 229, 255, 0)');
+        beamGreen.addColorStop(1, 'rgba(132, 255, 159, 0.38)');
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // End-of-song finisher
+      if (st.finaleActive) {
+        st.finaleTimer += dt;
+        const duration = 2.4;
+        drawAllOutAttackFinale(ctx, w, h, st.pendingResult?.rank ?? 'C', Math.min(1, st.finaleTimer / duration));
+        updateAndDrawGlassShards(ctx, st.glassShards, dt);
+        ctx.restore();
+        if (st.finaleTimer >= duration) {
+          completeAndProceedToResults();
+          return;
+        }
+        rafId = requestAnimationFrame(render);
+        return;
+      }
+
+      // Phase-Locked Smooth Visual Clock: eliminates WebAudio discrete quantum judder!
+      const rawAudioMs = audioEngine.getCurrentTimeMs() - cfg.audioOffsetMs;
+      if (st.paused || isLoading || !audioEngine.isPlaying()) {
+        st.smoothTimeMs = rawAudioMs;
+        st.clockInitialized = true;
+      } else if (!st.clockInitialized) {
+        st.smoothTimeMs = rawAudioMs;
+        st.clockInitialized = true;
+      } else {
+        st.smoothTimeMs += dt * 1000;
+        const drift = rawAudioMs - st.smoothTimeMs;
+        if (Math.abs(drift) > 35) {
+          st.smoothTimeMs = rawAudioMs;
+        } else {
+          st.smoothTimeMs += drift * 0.16;
+        }
+      }
+
+      const nowMs = st.smoothTimeMs;
+      const durationSec = Math.max(1, audioEngine.getDurationSec() || song.durationSec);
+      const progress = Math.min(1, Math.max(0, (nowMs + cfg.audioOffsetMs) / (durationSec * 1000)));
+
+      if (!st.paused && !st.finished && !isLoading) {
+        while (
+          st.firstActiveIdx < st.notes.length &&
+          (st.notes[st.firstActiveIdx].missed ||
+            (st.notes[st.firstActiveIdx].hit && !st.notes[st.firstActiveIdx].holding))
+        ) {
+          st.firstActiveIdx++;
+        }
+
+        for (let idx = st.firstActiveIdx; idx < st.notes.length; idx++) {
+          const n = st.notes[idx];
+          if (n.timeMs - nowMs > 600 && !n.holding) break;
+          if (!n.hit && !n.missed && nowMs - n.timeMs > MISS_AFTER) {
+            n.missed = true;
+            applyJudgment('MISS', n, centerX - botW / 2 + (botW / 4) * (n.lane + 0.5), judgeY, nowMs);
+          }
+          if (n.holding && n.durationMs && !n.holdCompleted) {
+            const endMs = n.timeMs + n.durationMs;
+            if (nowMs >= endMs) {
+              n.holding = false;
+              n.holdCompleted = true;
+              st.score += 500;
+              st.combo += 1;
+              if (st.combo > st.maxCombo) st.maxCombo = st.combo;
+            } else if (nowMs - (n.lastTickMs || n.timeMs) >= 120) {
+              n.lastTickMs = nowMs;
+              const fever = nowMs < st.theurgyActiveUntilMs;
+              st.score += fever ? 240 : 120;
+              if (!fever) st.theurgy = Math.min(100, st.theurgy + 0.8);
+            }
+          }
+        }
+
+        if (st.theurgy >= 100 && nowMs >= st.theurgyActiveUntilMs) {
+          activateTheurgy(nowMs);
+        }
+
+        if (st.cutIn) {
+          st.cutIn.timer -= dt;
+          if (st.cutIn.timer <= 0) st.cutIn = null;
+        }
+      }
+
+      const isFever = nowMs < st.theurgyActiveUntilMs;
+
+      // 1. Background (using cached gradient!)
+      ctx.fillStyle = (isFever ? bgGradFever : bgGradNormal) || '#020716';
+      ctx.fillRect(0, 0, w, h);
+      drawTartarusClockworkBg(ctx, w, h, nowPerf, st.combo, ACCENT, isFever);
+
+      ctx.save();
+      ctx.globalAlpha = isFever ? 0.22 : 0.11;
+      ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
+      const waveShift = (nowPerf * 0.04) % 240;
+      ctx.beginPath();
+      ctx.moveTo(-120 + waveShift, h);
+      ctx.lineTo(w * 0.55 + waveShift, -40);
+      ctx.lineTo(w * 0.72 + waveShift, -40);
+      ctx.lineTo(40 + waveShift, h);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Moon + spectrum ring
+      const moonX = w * 0.86;
+      const moonY = h * 0.25;
+      const moonR = Math.min(w, h) * 0.16;
+      const spectrum = audioEngine.getFrequencySpectrum();
+      ctx.save();
+      ctx.translate(moonX, moonY);
+      for (let i = 0; i < 28; i++) {
+        const val = spectrum[i] / 255;
+        const ang = (i / 28) * Math.PI * 2 + nowPerf * 0.0004;
+        ctx.strokeStyle = isFever ? '#ffe047' : i % 2 === 0 ? '#00e5ff' : '#84ff9f';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * (moonR + 5), Math.sin(ang) * (moonR + 5));
+        ctx.lineTo(Math.cos(ang) * (moonR + 8 + val * 36), Math.sin(ang) * (moonR + 8 + val * 36));
+        ctx.stroke();
+      }
+      ctx.fillStyle = moonGlowGrad || '#84ff9f';
+      ctx.beginPath();
+      ctx.arc(0, 0, moonR * 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#071b3d';
+      ctx.beginPath();
+      ctx.arc(moonR * 0.28, -moonR * 0.16, moonR * 0.76, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Banner (behind highway so notes stay readable)
+      if (st.cutIn) {
+        const c = st.cutIn;
+        drawCutInBanner(ctx, w, h, c.title, c.subtitle, c.color, c.timer, c.maxTimer, nowPerf, c.big);
+      }
+
+      // 2. Highway
+      const approachMs = 1000 / cfg.noteSpeed;
+      const slopeRatio = (h - topY) / (judgeY - topY);
+      const bottomEdgeW = topW + (botW - topW) * slopeRatio;
+      const trackColor = isFever ? '#ffe047' : ACCENT;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(3, 12, 34, 0.82)';
+      ctx.strokeStyle = trackColor;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(centerX - topW / 2, topY);
+      ctx.lineTo(centerX + topW / 2, topY);
+      ctx.lineTo(centerX + bottomEdgeW / 2, h);
+      ctx.lineTo(centerX - bottomEdgeW / 2, h);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      const pcLabels = ['D', 'F', 'J', 'K'];
+      const touchLabels = ['1', '2', '3', '4'];
+      const touchZones: [number, number][] = [
+        [6, div1],
+        [div1, div2],
+        [div2, div3],
+        [div3, w - 6],
+      ];
+
+      for (let c = 0; c < 4; c++) {
+        const colColor = LANE_COLORS[c];
+        const isHeld = st.lanePressed[c];
+        const tL = c / 4;
+        const tR = (c + 1) / 4;
+        const xTopL = centerX - topW / 2 + topW * tL;
+        const xTopR = centerX - topW / 2 + topW * tR;
+        const xJudgeL = centerX - botW / 2 + botW * tL;
+        const xJudgeR = centerX - botW / 2 + botW * tR;
+        const xBotL = centerX - bottomEdgeW / 2 + bottomEdgeW * tL;
+
+        if (isHeld) {
+          ctx.fillStyle = (c === 1 || c === 2 ? beamGreen : beamCyan) || 'rgba(0, 229, 255, 0.28)';
+          ctx.beginPath();
+          ctx.moveTo(xTopL, topY);
+          ctx.lineTo(xTopR, topY);
+          ctx.lineTo(xJudgeR, judgeY);
+          ctx.lineTo(xJudgeL, judgeY);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        if (c > 0) {
+          ctx.strokeStyle = c === 2 ? 'rgba(255, 255, 255, 0.34)' : 'rgba(0, 229, 255, 0.22)';
+          ctx.lineWidth = c === 2 ? 2 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(xTopL, topY);
+          ctx.lineTo(xBotL, h);
+          ctx.stroke();
+        }
+
+        const rx = (xJudgeL + xJudgeR) * 0.5;
+        const rw = (xJudgeR - xJudgeL) * 0.86;
+        ctx.fillStyle = isHeld ? '#ffffff' : `${colColor}33`;
+        ctx.strokeStyle = isHeld ? '#ffffff' : colColor;
+        ctx.lineWidth = isHeld ? 3.5 : 2.5;
+        ctx.fillRect(rx - rw / 2, judgeY - 7, rw, 14);
+        ctx.strokeRect(rx - rw / 2, judgeY - 7, rw, 14);
+
+        if (st.isTouchMode || cfg.showTouchHints) {
+          const [zL, zR] = st.isTouchMode ? touchZones[c] : [xJudgeL + 3, xJudgeR - 3];
+          const padTop = judgeY + 14;
+          const padH = h - padTop - 6;
+          ctx.fillStyle = isHeld
+            ? `${colColor}55`
+            : c % 2 === 0
+            ? 'rgba(0, 229, 255, 0.11)'
+            : 'rgba(132, 255, 159, 0.09)';
+          ctx.strokeStyle = isHeld ? '#ffffff' : `${colColor}88`;
+          ctx.lineWidth = isHeld ? 3 : 1.5;
+          ctx.fillRect(zL + 2, padTop, zR - zL - 4, padH);
+          ctx.strokeRect(zL + 2, padTop, zR - zL - 4, padH);
+          ctx.fillStyle = isHeld ? '#ffffff' : colColor;
+          ctx.font = 'italic 900 17px "Chakra Petch", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(st.isTouchMode ? touchLabels[c] : pcLabels[c], (zL + zR) * 0.5, padTop + padH * 0.64);
+        }
+      }
+
+      if (st.isTouchMode) {
+        [div1, div2, div3].forEach((dx, idx) => {
+          ctx.strokeStyle = idx === 1 ? 'rgba(255,255,255,0.45)' : 'rgba(0,229,255,0.35)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(dx, judgeY - 20);
+          ctx.lineTo(dx, h);
+          ctx.stroke();
+        });
+      }
+      ctx.textAlign = 'left';
+
+      // Notes (constant linear speed, scanning only active slice!)
+      const project = (frac: number) => {
+        const p = Math.max(0, frac);
+        return {
+          y: topY + (judgeY - topY) * p,
+          wSpan: topW + (botW - topW) * p,
+          scale: 0.48 + 0.52 * p,
+        };
+      };
+
+      for (let idx = st.firstActiveIdx; idx < st.notes.length; idx++) {
+        const n = st.notes[idx];
+        if (n.missed || (n.hit && !n.holding)) continue;
+        const dtMs = n.timeMs - nowMs;
+        if (dtMs > approachMs) break;
+        if (dtMs < -250 && !n.holding) continue;
+
+        const head = project(n.holding ? 1 : 1 - dtMs / approachMs);
+        const colFrac = (n.lane + 0.5) / 4;
+        const nx = centerX - head.wSpan / 2 + head.wSpan * colFrac;
+        const noteW = (head.wSpan / 4) * 0.84;
+        const noteH = Math.max(10, 22 * head.scale);
+
+        if (n.type === 'hold' && n.durationMs && !n.holdCompleted) {
+          const tailDt = n.timeMs + n.durationMs - nowMs;
+          const tail = project(Math.max(0, Math.min(1, 1 - tailDt / approachMs)));
+          const tx = centerX - tail.wSpan / 2 + tail.wSpan * colFrac;
+          const tailW = (tail.wSpan / 4) * 0.56;
+          ctx.fillStyle =
+            n.lane === 1 || n.lane === 2 ? 'rgba(132, 255, 159, 0.52)' : 'rgba(0, 229, 255, 0.52)';
+          ctx.beginPath();
+          ctx.moveTo(tx - tailW / 2, tail.y);
+          ctx.lineTo(tx + tailW / 2, tail.y);
+          ctx.lineTo(nx + noteW * 0.38, head.y);
+          ctx.lineTo(nx - noteW * 0.38, head.y);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        const col = n.type === 'shift' ? '#ffe047' : n.type === 'theurgy' ? '#ff4d94' : LANE_COLORS[n.lane];
+        ctx.fillStyle = col;
+        ctx.fillRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(nx - noteW * 0.35, head.y - noteH * 0.18, noteW * 0.7, noteH * 0.36);
+        ctx.strokeStyle = '#020617';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
+      }
+      ctx.restore();
+
+      // 3. Effects
+      updateAndDrawGlassShards(ctx, st.glassShards, dt);
+
+      for (let i = st.touchRipples.length - 1; i >= 0; i--) {
+        const tr = st.touchRipples[i];
+        tr.age += dt;
+        if (tr.age > 0.28) {
+          st.touchRipples.splice(i, 1);
+          continue;
+        }
+        const prog = tr.age / 0.28;
+        ctx.save();
+        ctx.globalAlpha = 1 - prog;
+        ctx.strokeStyle = tr.color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(tr.x, tr.y, 10 + prog * 34, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (let i = st.particles.length - 1; i >= 0; i--) {
+        const p = st.particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.14;
+        p.rot += p.vRot;
+        p.alpha -= dt * 2.1;
+        if (p.alpha <= 0) {
+          st.particles.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, p.alpha);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.shard) {
+          ctx.beginPath();
+          ctx.moveTo(0, -p.size);
+          ctx.lineTo(p.size * 0.75, p.size * 0.6);
+          ctx.lineTo(-p.size * 0.65, p.size * 0.4);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
+        }
+        ctx.restore();
+      }
+
+      for (let i = st.judges.length - 1; i >= 0; i--) {
+        const j = st.judges[i];
+        j.age += dt;
+        j.y -= dt * 36;
+        if (j.age > 0.58) {
+          st.judges.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, 1 - j.age / 0.58);
+        ctx.font = 'italic 900 22px "Anton", "Chakra Petch", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#020617';
+        ctx.fillText(j.text, j.x + 2, j.y + 2);
+        ctx.fillStyle = j.color;
+        ctx.fillText(j.text, j.x, j.y);
+        if (j.subText) {
+          ctx.font = 'italic 700 12px "Chakra Petch", sans-serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(j.subText, j.x, j.y + 16);
+        }
+        ctx.restore();
+      }
+
+      // 4. HUD
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillRect(0, 0, w, 5);
+      ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
+      ctx.fillRect(0, 0, w * progress, 5);
+
+      ctx.save();
+      ctx.translate(22, 14);
+      ctx.transform(1, 0, -0.22, 1, 0, 0);
+      ctx.fillStyle = 'rgba(2, 10, 28, 0.86)';
+      ctx.strokeStyle = trackColor;
+      ctx.lineWidth = 2;
+      ctx.fillRect(0, 0, 232, 60);
+      ctx.strokeRect(0, 0, 232, 60);
+      ctx.fillStyle = trackColor;
+      ctx.fillRect(0, 0, 7, 60);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'italic 800 14px "Chakra Petch", sans-serif';
+      ctx.fillText('DARK HOUR // TARTARUS', 14, 19);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.16)';
+      ctx.fillRect(14, 27, 136, 7);
+      ctx.fillStyle = st.hp > 35 ? '#38bdf8' : '#fb7185';
+      ctx.fillRect(14, 27, 1.36 * st.hp, 7);
+      ctx.font = '700 10px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#bae6fd';
+      ctx.fillText(`HP ${Math.round(st.hp)}%`, 156, 34);
+
+      const feverLeft = isFever ? (st.theurgyActiveUntilMs - nowMs) / THEURGY_DURATION_MS : 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.16)';
+      ctx.fillRect(14, 42, 136, 9);
+      ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
+      ctx.fillRect(14, 42, 1.36 * (isFever ? feverLeft * 100 : st.theurgy), 9);
+      ctx.fillStyle = isFever ? '#ffe047' : '#7dd3fc';
+      ctx.fillText(isFever ? 'ALL-OUT x2!' : `THEURGY ${Math.floor(st.theurgy)}%`, 156, 50);
+      ctx.restore();
+
+      const scoreRightX = w - (st.isTouchMode ? 116 : 76);
+      if (st.score !== st.lastFormattedScoreVal) {
+        st.lastFormattedScoreVal = st.score;
+        st.lastFormattedScoreStr = st.score.toLocaleString('pt-BR').padStart(7, '0');
+      }
+      ctx.save();
+      ctx.textAlign = 'right';
+      ctx.font = 'italic 900 26px "Anton", sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(st.lastFormattedScoreStr, scoreRightX, 38);
+      ctx.font = '700 11px "Chakra Petch", sans-serif';
+      ctx.fillStyle = ACCENT;
+      ctx.fillText(`${song.title} [${difficulty.toUpperCase()}]`, scoreRightX, 54);
+
+      if (st.combo >= 2) {
+        const pulse = 1 + Math.sin(nowPerf * 0.02) * 0.05;
+        ctx.translate(w - 28, h * 0.45);
+        ctx.scale(pulse, pulse);
+        ctx.font = 'italic 900 44px "Anton", sans-serif';
+        ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
+        ctx.fillText(`${st.combo}`, 0, 0);
+        ctx.font = 'italic 800 12px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText('COMBO', 0, 16);
+      }
+      ctx.restore();
+
+      ctx.restore();
+      rafId = requestAnimationFrame(render);
+    };
+
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [activateTheurgy, applyJudgment, completeAndProceedToResults, difficulty, song]);
+
+  return (
+    <div className="stage-root">
+      <canvas
+        ref={canvasRef}
+        className="stage-canvas"
+        onTouchStart={onCanvasTouchStart}
+        onTouchMove={onCanvasTouchMove}
+        onTouchEnd={onCanvasTouchEnd}
+        onTouchCancel={onCanvasTouchEnd}
+      />
+
+      <button className="stage-pause-btn" onClick={togglePause} aria-label="Pausar">
+        <Pause size={20} />
+      </button>
+
+      {loadingAudio && (
+        <div className="stage-overlay">
+          <div className="p3r-modal-card">
+            <div className="p3r-tag">DARK HOUR SYNCHRONIZING</div>
+            <h2>PREPARANDO FAIXA DE ÁUDIO...</h2>
+          </div>
+        </div>
+      )}
+
+      {isPaused && (
+        <div className="stage-overlay">
+          <div className="p3r-modal-card">
+            <div className="p3r-tag">TARTARUS PAUSE MENU</div>
+            <h2>PAUSA</h2>
+            <p className="pause-hint">
+              iPhone: toque nos pads 1 · 2 · 3 · 4 | PC: D · F · J · K — o THEURGY ativa sozinho
+              quando a barra enche.
+            </p>
+            <div className="pause-actions">
+              <button className="p3r-btn primary" onClick={togglePause}>
+                <Play size={18} /> CONTINUAR
+              </button>
+              <button className="p3r-btn" onClick={onToggleHitSound}>
+                SOM TECLA:{' '}
+                {settings.hitSoundMode === 'off'
+                  ? 'MUDO'
+                  : settings.hitSoundMode === 'soft'
+                  ? 'SUAVE'
+                  : 'TAMBORIM'}
+              </button>
+              <button className="p3r-btn" onClick={startNewRun}>
+                <RotateCcw size={18} /> REINICIAR
+              </button>
+              <button
+                className="p3r-btn danger"
+                onClick={() => {
+                  audioEngine.stopSong();
+                  onExit();
+                }}
+              >
+                <LogOut size={18} /> MENU
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

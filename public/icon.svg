@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#03091c"/>
+      <stop offset="60%" stop-color="#082459"/>
+      <stop offset="100%" stop-color="#00d8ff"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#84ff9f"/>
+      <stop offset="100%" stop-color="#00e5ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <polygon points="36,410 476,120 476,205 36,472" fill="#00e5ff" opacity="0.22"/>
+  <circle cx="268" cy="236" r="142" fill="url(#moon)"/>
+  <circle cx="314" cy="204" r="118" fill="#051336"/>
+  <polygon points="108,358 418,176 382,258 148,392" fill="#ffffff"/>
+  <text x="84" y="452" font-family="Arial Black, sans-serif" font-weight="900" font-style="italic" font-size="76" fill="#00e5ff">DH 4K</text>
+</svg>
