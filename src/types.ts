@@ -35,6 +35,8 @@ export interface SongTrack {
   charts: Record<Difficulty, BeatNote[]>;
 }
 
+export type RankGrade = 'S+' | 'S' | 'A' | 'B' | 'C';
+
 export interface PlayResult {
   song: SongTrack;
   difficulty: Difficulty;
@@ -42,9 +44,19 @@ export interface PlayResult {
   maxCombo: number;
   counts: Record<Judgment, number>;
   accuracy: number;
-  rank: 'S+' | 'S' | 'A' | 'B' | 'C';
+  rank: RankGrade;
+  fullCombo: boolean;
+  avgTimingOffsetMs: number;
   theurgiesTriggered: number;
   shiftsTriggered: number;
+}
+
+export interface SongBestRecord {
+  score: number;
+  rank?: RankGrade;
+  accuracy?: number;
+  maxCombo?: number;
+  fullCombo?: boolean;
 }
 
 export interface UserSettings {

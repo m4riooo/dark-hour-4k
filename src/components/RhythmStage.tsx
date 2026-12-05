@@ -47,6 +47,12 @@ interface TouchRipple {
   age: number;
 }
 
+interface TimingMark {
+  deltaMs: number;
+  color: string;
+  age: number;
+}
+
 interface FloatingJudge {
   text: string;
   subText?: string;
@@ -91,6 +97,13 @@ function detectTouch(): boolean {
   return typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 }
 
+function formatClockSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+
 function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
   return {
     notes,
@@ -100,6 +113,7 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     score: 0,
     lastFormattedScoreVal: -1,
     lastFormattedScoreStr: '0000000',
+    liveAccuracyStr: '100.0%',
     combo: 0,
     maxCombo: 0,
     hp: 100,
@@ -108,12 +122,15 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     oneMoreUntilMs: 0,
     theurgiesTriggered: 0,
     shiftsTriggered: 0,
+    timingSumMs: 0,
+    timingCount: 0,
     counts: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 } as Record<Judgment, number>,
     lanePressed: [false, false, false, false],
     isTouchMode,
     particles: [] as Particle[],
     glassShards: [] as GlassShard[],
     touchRipples: [] as TouchRipple[],
+    timingMarks: [] as TimingMark[],
     judges: [] as FloatingJudge[],
     cutIn: null as CutInBanner | null,
     finaleActive: false,
@@ -196,9 +213,22 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   );
 
   const applyJudgment = useCallback(
-    (judgment: Judgment, note: RuntimeNote, hitX: number, hitY: number, nowMs: number) => {
+    (
+      judgment: Judgment,
+      note: RuntimeNote,
+      hitX: number,
+      hitY: number,
+      nowMs: number,
+      deltaMs = 0
+    ) => {
       const st = stateRef.current;
       st.counts[judgment] += 1;
+
+      const totalJudged =
+        st.counts.PERFECT + st.counts.GREAT + st.counts.GOOD + st.counts.MISS;
+      const weightedAcc =
+        st.counts.PERFECT + st.counts.GREAT * 0.78 + st.counts.GOOD * 0.45;
+      st.liveAccuracyStr = `${(Math.round((weightedAcc / totalJudged) * 1000) / 10).toFixed(1)}%`;
 
       if (judgment === 'MISS') {
         st.combo = 0;
@@ -210,6 +240,15 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
       st.combo += 1;
       if (st.combo > st.maxCombo) st.maxCombo = st.combo;
+
+      const jColor =
+        judgment === 'PERFECT' ? '#00e5ff' : judgment === 'GREAT' ? '#84ff9f' : '#fde047';
+
+      // Track signed Early/Late error in ms
+      st.timingSumMs += deltaMs;
+      st.timingCount += 1;
+      st.timingMarks.push({ deltaMs, color: jColor, age: 0 });
+      if (st.timingMarks.length > 16) st.timingMarks.shift();
 
       const isFever = nowMs < st.theurgyActiveUntilMs;
       const isOneMore = nowMs < st.oneMoreUntilMs;
@@ -234,12 +273,14 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         audioEngine.playHitSfx(judgment, note.type !== 'tap');
       }
 
-      const jColor =
-        judgment === 'PERFECT' ? '#00e5ff' : judgment === 'GREAT' ? '#84ff9f' : '#fde047';
+      const timingHint =
+        judgment !== 'PERFECT' ? (deltaMs < 0 ? 'EARLY' : 'LATE') : undefined;
       const subLabel = isFever
         ? 'ALL-OUT x2!'
         : note.type === 'shift'
         ? 'SHIFT!'
+        : timingHint
+        ? timingHint
         : judgment === 'PERFECT' && st.combo % 10 === 0
         ? 'CRITICAL!'
         : undefined;
@@ -285,6 +326,9 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         ? 'B'
         : 'C';
 
+    const avgTimingOffsetMs =
+      st.timingCount > 0 ? Math.round(st.timingSumMs / st.timingCount) : 0;
+
     st.pendingResult = {
       song,
       difficulty,
@@ -293,6 +337,8 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       counts: { ...st.counts },
       accuracy,
       rank,
+      fullCombo: st.counts.MISS === 0,
+      avgTimingOffsetMs,
       theurgiesTriggered: st.theurgiesTriggered,
       shiftsTriggered: st.shiftsTriggered,
     };
@@ -313,12 +359,16 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       if (st.paused || st.finished || loadingAudio) return;
 
       st.lanePressed[lane] = true;
-      const nowMs = audioEngine.getCurrentTimeMs() - settings.audioOffsetMs;
+      const nowMs = st.clockInitialized
+        ? st.smoothTimeMs
+        : audioEngine.getCurrentTimeMs() - settingsRef.current.audioOffsetMs;
 
       let candidate: RuntimeNote | null = null;
       let bestAbs = Infinity;
-      for (const n of st.notes) {
+      for (let i = st.firstActiveIdx; i < st.notes.length; i++) {
+        const n = st.notes[i];
         if (n.hit || n.missed || n.lane !== lane) continue;
+        if (n.timeMs - nowMs > GOOD_WIN + 40) break;
         const diff = Math.abs(n.timeMs - nowMs);
         if (diff <= GOOD_WIN && diff < bestAbs) {
           bestAbs = diff;
@@ -343,7 +393,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         }
         const j: Judgment =
           bestAbs <= PERFECT_WIN ? 'PERFECT' : bestAbs <= GREAT_WIN ? 'GREAT' : 'GOOD';
-        applyJudgment(j, candidate, hitX, hitY, nowMs);
+        applyJudgment(j, candidate, hitX, hitY, nowMs, nowMs - candidate.timeMs);
       } else {
         spawnParticles(hitX, hitY, 'rgba(0,229,255,0.35)', 3, false);
       }
@@ -944,11 +994,53 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         ctx.restore();
       }
 
-      // 4. HUD
+      // 4. HUD Pro (Progress, Timing Error Bar, Live Accuracy & Elapsed Time)
       ctx.fillStyle = 'rgba(255,255,255,0.12)';
       ctx.fillRect(0, 0, w, 5);
       ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
       ctx.fillRect(0, 0, w * progress, 5);
+
+      // Compact Early / Late Timing Error Bar right below top progress bar (super easy to read without hiding notes!)
+      const barW = Math.min(200, w * 0.24);
+      const barX = centerX - barW * 0.5;
+      const barY = 18;
+      ctx.save();
+      ctx.fillStyle = 'rgba(2, 10, 28, 0.72)';
+      ctx.fillRect(barX, barY - 5, barW, 10);
+      // Center PERFECT zone highlight (±50ms out of ±142ms)
+      const perfHalfW = (PERFECT_WIN / GOOD_WIN) * (barW * 0.5);
+      ctx.fillStyle = 'rgba(0, 229, 255, 0.24)';
+      ctx.fillRect(centerX - perfHalfW, barY - 4, perfHalfW * 2, 8);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.fillRect(centerX - 1, barY - 6, 2, 12);
+
+      for (let i = st.timingMarks.length - 1; i >= 0; i--) {
+        const tm = st.timingMarks[i];
+        tm.age += dt;
+        if (tm.age > 2.2) {
+          st.timingMarks.splice(i, 1);
+          continue;
+        }
+        const norm = Math.max(-1, Math.min(1, tm.deltaMs / GOOD_WIN));
+        const mx = centerX + norm * (barW * 0.48);
+        ctx.globalAlpha = Math.max(0.15, 1 - tm.age / 2.2);
+        ctx.fillStyle = tm.color;
+        ctx.fillRect(mx - 1.5, barY - 5, 3, 10);
+      }
+      ctx.globalAlpha = 0.75;
+      ctx.font = '700 9px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#94a3b8';
+      ctx.textAlign = 'right';
+      ctx.fillText('EARLY', barX - 5, barY + 3);
+      ctx.textAlign = 'left';
+      ctx.fillText('LATE', barX + barW + 5, barY + 3);
+      if (st.timingCount >= 3) {
+        const avgMs = Math.round(st.timingSumMs / st.timingCount);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = Math.abs(avgMs) <= 15 ? '#84ff9f' : '#fde047';
+        ctx.fillText(`${avgMs >= 0 ? '+' : ''}${avgMs}ms`, centerX, barY + 16);
+      }
+      ctx.restore();
 
       ctx.save();
       ctx.translate(22, 14);
@@ -962,8 +1054,12 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       ctx.fillRect(0, 0, 7, 60);
 
       ctx.fillStyle = '#ffffff';
-      ctx.font = 'italic 800 14px "Chakra Petch", sans-serif';
-      ctx.fillText('DARK HOUR // TARTARUS', 14, 19);
+      ctx.font = 'italic 800 13px "Chakra Petch", sans-serif';
+      ctx.fillText(
+        `${formatClockSec((nowMs + cfg.audioOffsetMs) / 1000)} / ${formatClockSec(durationSec)}`,
+        14,
+        19
+      );
 
       ctx.fillStyle = 'rgba(255,255,255,0.16)';
       ctx.fillRect(14, 27, 136, 7);
@@ -991,10 +1087,10 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       ctx.textAlign = 'right';
       ctx.font = 'italic 900 26px "Anton", sans-serif';
       ctx.fillStyle = '#ffffff';
-      ctx.fillText(st.lastFormattedScoreStr, scoreRightX, 38);
-      ctx.font = '700 11px "Chakra Petch", sans-serif';
-      ctx.fillStyle = ACCENT;
-      ctx.fillText(`${song.title} [${difficulty.toUpperCase()}]`, scoreRightX, 54);
+      ctx.fillText(st.lastFormattedScoreStr, scoreRightX, 36);
+      ctx.font = 'italic 800 13px "Chakra Petch", sans-serif';
+      ctx.fillStyle = '#84ff9f';
+      ctx.fillText(`${st.liveAccuracyStr}  •  ${difficulty.toUpperCase()}`, scoreRightX, 53);
 
       if (st.combo >= 2) {
         const pulse = 1 + Math.sin(nowPerf * 0.02) * 0.05;

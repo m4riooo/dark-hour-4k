@@ -17,6 +17,8 @@ import {
   Difficulty,
   HitSoundMode,
   PlayResult,
+  RankGrade,
+  SongBestRecord,
   SongTrack,
   UserSettings,
 } from './types';
@@ -51,6 +53,19 @@ const DEFAULT_SETTINGS: UserSettings = {
 
 // Keeps the old key format so records saved before this update still count
 const scoreKeyFor = (songId: string, diff: Difficulty) => `${songId}__highway__${diff}`;
+const RANK_ORDER: Record<RankGrade, number> = { 'S+': 5, S: 4, A: 3, B: 2, C: 1 };
+
+function normalizeRecordMap(rawMap: Record<string, unknown>): Record<string, SongBestRecord> {
+  const out: Record<string, SongBestRecord> = {};
+  for (const [k, val] of Object.entries(rawMap || {})) {
+    if (typeof val === 'number') {
+      out[k] = { score: val };
+    } else if (val && typeof val === 'object' && 'score' in val) {
+      out[k] = val as SongBestRecord;
+    }
+  }
+  return out;
+}
 
 export const App: React.FC = () => {
   const [screen, setScreen] = useState<ScreenState>('hub');
@@ -75,9 +90,9 @@ export const App: React.FC = () => {
     }
   });
 
-  const [highScores, setHighScores] = useState<Record<string, number>>(() => {
+  const [records, setRecords] = useState<Record<string, SongBestRecord>>(() => {
     try {
-      return JSON.parse(localStorage.getItem(HIGHSCORES_KEY) || '{}');
+      return normalizeRecordMap(JSON.parse(localStorage.getItem(HIGHSCORES_KEY) || '{}'));
     } catch {
       return {};
     }
@@ -163,7 +178,8 @@ export const App: React.FC = () => {
   }, []);
 
   const selectedSong = songs.find((s) => s.id === selectedSongId) || songs[0];
-  const bestScore = highScores[scoreKeyFor(selectedSong.id, difficulty)] || 0;
+  const selectedRec = records[scoreKeyFor(selectedSong.id, difficulty)];
+  const bestScore = selectedRec?.score || 0;
 
   useEffect(() => {
     if (selectedSong) audioEngine.warmSongInBackground(selectedSong);
@@ -281,13 +297,25 @@ export const App: React.FC = () => {
 
   const handleFinishStage = (result: PlayResult) => {
     const key = scoreKeyFor(result.song.id, result.difficulty);
-    const previous = highScores[key] || 0;
-    setLastWasRecord(result.score > previous);
+    const prevRec = records[key];
+    const previousScore = prevRec?.score || 0;
+    setLastWasRecord(result.score > previousScore);
     setLastResult(result);
-    setHighScores((prev) => {
-      const updated = { ...prev, [key]: Math.max(prev[key] || 0, result.score) };
-      localStorage.setItem(HIGHSCORES_KEY, JSON.stringify(updated));
-      return updated;
+
+    setRecords((prev) => {
+      const old = prev[key];
+      const bestRank =
+        !old?.rank || RANK_ORDER[result.rank] > RANK_ORDER[old.rank] ? result.rank : old.rank;
+      const updatedRec: SongBestRecord = {
+        score: Math.max(old?.score || 0, result.score),
+        rank: bestRank,
+        accuracy: Math.max(old?.accuracy || 0, result.accuracy),
+        maxCombo: Math.max(old?.maxCombo || 0, result.maxCombo),
+        fullCombo: Boolean(old?.fullCombo || result.fullCombo),
+      };
+      const next = { ...prev, [key]: updatedRec };
+      localStorage.setItem(HIGHSCORES_KEY, JSON.stringify(next));
+      return next;
     });
     setScreen('result');
   };
@@ -390,6 +418,7 @@ export const App: React.FC = () => {
               <div className="song-scroll">
                 {songs.map((song) => {
                   const active = song.id === selectedSong.id;
+                  const songRec = records[scoreKeyFor(song.id, difficulty)];
                   return (
                     <div
                       key={song.id}
@@ -404,9 +433,16 @@ export const App: React.FC = () => {
                         <div className="song-card-title-row">
                           <strong>{song.title}</strong>
                           {song.isCustom && <span className="custom-chip">MP3</span>}
+                          {songRec?.rank && (
+                            <span className={`list-rank-pill rank-${songRec.rank.replace('+', 'plus')}`}>
+                              {songRec.rank}
+                            </span>
+                          )}
+                          {songRec?.fullCombo && <span className="list-fc-pill">FC</span>}
                         </div>
                         <span className="song-card-sub">
                           {song.bpm} BPM • {song.durationSec}s • {song.charts[difficulty]?.length || 0} notas
+                          {songRec?.accuracy !== undefined && ` • ${songRec.accuracy}%`}
                         </span>
                       </div>
 
@@ -469,7 +505,12 @@ export const App: React.FC = () => {
               <div className="config-card track-card">
                 <div className="track-header-row">
                   <span className="section-label">FAIXA SELECIONADA</span>
-                  <span className="best-score-tag">RECORDE: {bestScore.toLocaleString('pt-BR')}</span>
+                  <span className="best-score-tag">
+                    {selectedRec?.rank ? `[${selectedRec.rank}] ` : ''}
+                    RECORDE: {bestScore.toLocaleString('pt-BR')}
+                    {selectedRec?.accuracy !== undefined ? ` • ${selectedRec.accuracy}%` : ''}
+                    {selectedRec?.maxCombo ? ` • ${selectedRec.maxCombo}x` : ''}
+                  </span>
                 </div>
                 <div className="track-info">
                   <strong style={{ color: selectedSong.accentColor }}>{selectedSong.title}</strong>

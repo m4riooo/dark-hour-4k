@@ -15,18 +15,29 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
   onReplay,
   onMenu,
 }) => {
+  const timingTag =
+    Math.abs(result.avgTimingOffsetMs) <= 10
+      ? `TIMING: ${result.avgTimingOffsetMs >= 0 ? '+' : ''}${result.avgTimingOffsetMs}ms (CRAVADO)`
+      : result.avgTimingOffsetMs < 0
+      ? `TIMING MÉDIO: ${result.avgTimingOffsetMs}ms (EARLY)`
+      : `TIMING MÉDIO: +${result.avgTimingOffsetMs}ms (LATE)`;
+
   return (
     <div className="result-screen single">
       <div className="result-left">
         <div className="p3r-tag">BATTLE REPORT // DARK HOUR CLEARED</div>
         <h1 className="result-song-title">{result.song.title}</h1>
-        <div className="result-sub">TARTARUS 4K • {result.difficulty.toUpperCase()}</div>
+        <div className="result-sub">
+          TARTARUS 4K • {result.difficulty.toUpperCase()} • {timingTag}
+        </div>
 
         <div className="result-score-box">
           <div className={`rank-emblem rank-${result.rank.replace('+', 'plus')}`}>{result.rank}</div>
           <div>
             <div className="score-label">
-              TOTAL SCORE {isNewRecord && <span className="new-record">NOVO RECORDE!</span>}
+              TOTAL SCORE
+              {isNewRecord && <span className="new-record">NOVO RECORDE!</span>}
+              {result.fullCombo && <span className="fc-badge">FULL COMBO</span>}
             </div>
             <div className="score-big">{result.score.toLocaleString('pt-BR')}</div>
             <div className="acc-line">

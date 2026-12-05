@@ -1206,3 +1206,37 @@ body,
   font-size: 0.66rem;
   font-weight: 900;
 }
+
+/* History Badges (Rank & Full Combo) */
+.list-rank-pill {
+  font-family: 'Anton', sans-serif;
+  font-size: 0.72rem;
+  padding: 0 6px;
+  background: rgba(0, 229, 255, 0.22);
+  border: 1px solid var(--p3-cyan);
+  color: var(--p3-cyan);
+}
+
+.list-rank-pill.rank-Splus,
+.list-rank-pill.rank-S {
+  background: rgba(255, 224, 71, 0.2);
+  border-color: var(--p3-gold);
+  color: var(--p3-gold);
+}
+
+.list-fc-pill {
+  background: var(--p3-moon);
+  color: #020617;
+  font-size: 0.62rem;
+  font-weight: 900;
+  padding: 1px 5px;
+}
+
+.fc-badge {
+  margin-left: 8px;
+  background: var(--p3-moon);
+  color: #020617;
+  padding: 1px 6px;
+  font-size: 0.66rem;
+  font-weight: 900;
+}
