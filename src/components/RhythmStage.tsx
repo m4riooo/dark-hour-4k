@@ -206,8 +206,8 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       st.theurgiesTriggered += 1;
       st.hp = Math.min(100, st.hp + 20);
       audioEngine.playGlassShatterAndTheurgy();
-      triggerShatterBurst('#ffe047', 34);
-      triggerCutIn('THEURGY // ALL-OUT x2!', 'Pontuação em dobro por 8 segundos', '#ffe047', true, 2.0);
+      triggerShatterBurst('#ffe047', 16);
+      triggerCutIn('THEURGY // ALL-OUT x2!', 'Pontuação em dobro por 8 segundos', '#ffe047', false, 1.45);
     },
     [triggerCutIn, triggerShatterBurst]
   );
@@ -275,15 +275,14 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
       const timingHint =
         judgment !== 'PERFECT' ? (deltaMs < 0 ? 'EARLY' : 'LATE') : undefined;
-      const subLabel = isFever
-        ? 'ALL-OUT x2!'
-        : note.type === 'shift'
-        ? 'SHIFT!'
-        : timingHint
-        ? timingHint
-        : judgment === 'PERFECT' && st.combo % 10 === 0
-        ? 'CRITICAL!'
-        : undefined;
+      const subLabel =
+        note.type === 'shift'
+          ? 'SHIFT!'
+          : timingHint
+          ? timingHint
+          : judgment === 'PERFECT' && st.combo % 10 === 0
+          ? 'CRITICAL!'
+          : undefined;
 
       st.judges.push({
         text: judgment === 'PERFECT' ? 'PERFECT!!' : judgment === 'GREAT' ? 'GREAT' : 'GOOD',
@@ -616,9 +615,9 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         bgGradNormal.addColorStop(1, '#03112b');
 
         bgGradFever = ctx.createLinearGradient(0, 0, w, h);
-        bgGradFever.addColorStop(0, '#071c44');
-        bgGradFever.addColorStop(0.5, '#0c356a');
-        bgGradFever.addColorStop(1, '#1d1038');
+        bgGradFever.addColorStop(0, '#030b22');
+        bgGradFever.addColorStop(0.55, '#071d4a');
+        bgGradFever.addColorStop(1, '#0c1538');
 
         const moonR = Math.min(w, h) * 0.16;
         moonGlowGrad = ctx.createRadialGradient(0, 0, moonR * 0.2, 0, 0, moonR * 1.45);
@@ -726,7 +725,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       drawTartarusClockworkBg(ctx, w, h, nowPerf, st.combo, ACCENT, isFever);
 
       ctx.save();
-      ctx.globalAlpha = isFever ? 0.22 : 0.11;
+      ctx.globalAlpha = isFever ? 0.13 : 0.1;
       ctx.fillStyle = isFever ? '#ffe047' : ACCENT;
       const waveShift = (nowPerf * 0.04) % 240;
       ctx.beginPath();
@@ -765,11 +764,12 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       ctx.fill();
       ctx.restore();
 
-      // Banner (behind highway so notes stay readable)
+      // Banner & Glass Shards (drawn strictly BEHIND the opaque highway so notes stay 100% crisp!)
       if (st.cutIn) {
         const c = st.cutIn;
         drawCutInBanner(ctx, w, h, c.title, c.subtitle, c.color, c.timer, c.maxTimer, nowPerf, c.big);
       }
+      updateAndDrawGlassShards(ctx, st.glassShards, dt);
 
       // 2. Highway
       const approachMs = 1000 / cfg.noteSpeed;
@@ -778,7 +778,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       const trackColor = isFever ? '#ffe047' : ACCENT;
 
       ctx.save();
-      ctx.fillStyle = 'rgba(3, 12, 34, 0.82)';
+      ctx.fillStyle = 'rgba(2, 8, 22, 0.94)';
       ctx.strokeStyle = trackColor;
       ctx.lineWidth = 2.5;
       ctx.beginPath();
@@ -920,9 +920,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       }
       ctx.restore();
 
-      // 3. Effects
-      updateAndDrawGlassShards(ctx, st.glassShards, dt);
-
+      // 3. Effects (only clean hit ripples, particles & judgments in foreground)
       for (let i = st.touchRipples.length - 1; i >= 0; i--) {
         const tr = st.touchRipples[i];
         tr.age += dt;

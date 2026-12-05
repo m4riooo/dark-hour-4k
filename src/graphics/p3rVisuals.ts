@@ -59,7 +59,7 @@ export function updateAndDrawGlassShards(
       continue;
     }
     ctx.save();
-    ctx.globalAlpha = Math.max(0, s.alpha * 0.78);
+    ctx.globalAlpha = Math.max(0, s.alpha * 0.45);
     ctx.translate(s.x, s.y);
     ctx.rotate(s.rot);
     ctx.fillStyle = s.color;
