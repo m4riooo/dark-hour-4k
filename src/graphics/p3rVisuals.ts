@@ -180,13 +180,16 @@ export function drawCutInBanner(
   const stripH = big ? 78 : 62;
   const halfH = stripH * 0.5;
 
-  const grad = ctx.createLinearGradient(-w * 0.6, 0, w * 0.6, 0);
-  grad.addColorStop(0, '#010512');
-  grad.addColorStop(0.4, '#07193f');
-  grad.addColorStop(0.8, color + '66');
-  grad.addColorStop(1, '#020617');
-  ctx.fillStyle = grad;
+  // Layered zero-allocation fill (avoids creating a CanvasGradient every frame during gameplay)
+  ctx.fillStyle = '#030d24';
   ctx.fillRect(-w, -halfH, w * 2, stripH);
+  ctx.fillStyle = '#08204d';
+  ctx.fillRect(-w * 0.35, -halfH, w * 1.35, stripH);
+  ctx.save();
+  ctx.globalAlpha = exitAlpha * 0.22;
+  ctx.fillStyle = color;
+  ctx.fillRect(w * 0.08, -halfH, w * 0.92, stripH);
+  ctx.restore();
 
   ctx.strokeStyle = 'rgba(255,255,255,0.14)';
   ctx.lineWidth = 1.5;

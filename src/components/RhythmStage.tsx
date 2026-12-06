@@ -202,9 +202,11 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
   const triggerShatterBurst = useCallback((color: string, count = 24) => {
     const canvas = canvasRef.current;
-    const w = canvas ? canvas.clientWidth : 844;
-    const h = canvas ? canvas.clientHeight : 390;
-    stateRef.current.glassShards.push(...createScreenShatterShards(w, h, color, count));
+    const w = Math.max(320, canvas ? canvas.clientWidth : 844);
+    const h = Math.max(200, canvas ? canvas.clientHeight : 390);
+    const shards = stateRef.current.glassShards;
+    shards.push(...createScreenShatterShards(w, h, color, count));
+    if (shards.length > 64) shards.splice(0, shards.length - 64);
   }, []);
 
   const triggerCutIn = useCallback(
@@ -472,9 +474,11 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     setIsPaused(false);
     setIsGameOver(false);
 
-    const chartSource = song.charts[difficulty] || song.charts.normal;
+    const chartSource = [...(song.charts[difficulty] || song.charts.normal)]
+      .map((n) => ({ ...n }))
+      .sort((a, b) => a.timeMs - b.timeMs);
     const wasTouch = stateRef.current.isTouchMode || detectTouch();
-    const st = createInitialState(chartSource.map((n) => ({ ...n })), wasTouch);
+    const st = createInitialState(chartSource, wasTouch);
     st.cutIn = {
       title: 'DARK HOUR // START',
       subtitle: `${song.title} — ${difficulty.toUpperCase()}`,
@@ -667,7 +671,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
     const render = (nowPerf: number) => {
       const rawDt = (nowPerf - lastFrameTime) / 1000;
-      const dt = Math.min(0.05, Math.max(0.0005, rawDt));
+      const dt = Number.isFinite(rawDt) ? Math.min(0.05, Math.max(0.0005, rawDt)) : 0.016;
       lastFrameTime = nowPerf;
 
       const canvas = canvasRef.current;
@@ -676,15 +680,26 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         return;
       }
       const ctx = canvas.getContext('2d', { alpha: false });
-      if (!ctx) return;
+      if (!ctx) {
+        rafId = requestAnimationFrame(render);
+        return;
+      }
 
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+      if (w < 10 || h < 10) {
+        rafId = requestAnimationFrame(render);
+        return;
       }
+
+      try {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const targetW = Math.floor(w * dpr);
+        const targetH = Math.floor(h * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
 
       const st = stateRef.current;
       const cfg = settingsRef.current;
@@ -847,6 +862,14 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
           st.cutIn.timer -= dt;
           if (st.cutIn.timer <= 0) st.cutIn = null;
         }
+
+        if (
+          durationSec > 1 &&
+          nowMs >= durationSec * 1000 + 250 &&
+          !audioEngine.isPlaying()
+        ) {
+          finishSong();
+        }
       }
 
       const isFever = nowMs < st.theurgyActiveUntilMs;
@@ -945,6 +968,14 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         [div3, w - 6],
       ];
 
+      // Precompute active hold state per lane in O(active slice) instead of 4x full-array .some()
+      const holdingPerLane: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+      for (let idx = st.firstActiveIdx; idx < st.notes.length; idx++) {
+        const n = st.notes[idx];
+        if (n.timeMs > nowMs + 300) break;
+        if (n.holding && !n.holdCompleted) holdingPerLane[n.lane] = true;
+      }
+
       for (let c = 0; c < 4; c++) {
         const colColor = LANE_COLORS[c];
         const isHeld = st.lanePressed[c];
@@ -980,9 +1011,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         const rw = (xJudgeR - xJudgeL) * 0.86;
         const flash = st.laneHitFlash[c];
         const flashCol = st.laneHitColor[c];
-        const holdingNow = st.notes.some(
-          (n) => n.holding && n.lane === c && !n.holdCompleted
-        );
+        const holdingNow = holdingPerLane[c];
 
         if (flash > 0) {
           const p = 1 - flash / 0.24;
@@ -1327,7 +1356,15 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         ctx.restore();
       }
 
-      ctx.restore();
+        ctx.restore();
+      } catch (err) {
+        console.error('[RhythmStage render error]', err);
+        try {
+          ctx.restore();
+        } catch {
+          // ignore unbalanced restore after transient failure
+        }
+      }
       rafId = requestAnimationFrame(render);
     };
 

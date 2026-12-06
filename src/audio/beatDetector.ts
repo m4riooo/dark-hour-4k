@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 5;
+export const CURRENT_CHART_VERSION = 6;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -97,20 +97,22 @@ interface GridSlot {
   barIndex: number;
   role: OnsetRole;
   salience: number;
+  prominence: number;
   drumSalience: number;
   melSalience: number;
   melodyPitch: number;
   rmsRatio: number;
+  barEnergy: number;
 }
 
 /**
- * Auto-Beatmap v5 ("Phase-Locked Grid + Spectral Contour"):
- * 1. Uses 512-pt SuperFlux across 24 bands to extract Kick, Snare, and Melodic/Vocal transients.
+ * Auto-Beatmap v6 ("Musical Phrasing + Real Transient Prominence"):
+ * 1. Uses 512-pt SuperFlux across 24 perceptual bands to separate Kick, Snare, and Vocal/Lead transients.
  * 2. Estimates sub-millisecond BPM (0.05 BPM resolution) across 82–176 BPM with Kick/Snare octave disambiguation.
- * 3. Locks a rock-solid global Beat-Phase Grid (never drifts half-a-beat in dense choruses!).
- * 4. Evaluates exact musical subdivisions (1/4, 1/8, 1/16, or 1/3 swing) against real spectral peaks
- *    using local-mean salience (resilient to flat compressed mastering!).
- * 5. Choreographs all 4 columns using melodic pitch contour + balanced hand alternation without blind repetitive loops.
+ * 3. Locks a global Beat-Phase Grid, measuring 4-beat bar energy so quiet intros/verses breathe and choruses surge.
+ * 4. Requires genuine transient peak prominence above the local valley floor (eliminating fake metronome notes on held pads/rests).
+ * 5. Choreographs 4 columns with consistent musical grammar: outer Kick anchors (0/3), inner Snare pockets (1/2),
+ *    and smooth pitch-contour melodic staircases instead of arbitrary column balancing.
  */
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
@@ -276,6 +278,7 @@ export function analyzeAudioAndGenerateCharts(
 
   const sortedFlux = Float32Array.from(flux).sort();
   const p90Flux = Math.max(0.01, sortedFlux[Math.floor(numFrames * 0.9)] || 0.1);
+  const p96Flux = Math.max(p90Flux, sortedFlux[Math.floor(numFrames * 0.96)] || p90Flux);
   const sortedRms = Float32Array.from(frameRms).sort();
   const p90Rms = Math.max(0.005, sortedRms[Math.floor(numFrames * 0.9)] || 0.05);
 
@@ -442,7 +445,33 @@ export function analyzeAudioAndGenerateCharts(
     if (downbeatPhaseScores[p] > downbeatPhaseScores[barPhase]) barPhase = p;
   }
 
-  // Helper: evaluate spectral transient inside ±radiusMs of an exact musical slot!
+  // Measure 4-beat bar energy curve (distinguishes quiet intros/bridges/verses from full choruses!)
+  const numBars = Math.max(1, Math.ceil((beatGridMs.length + 4) / 4));
+  const barEnergyArr = new Float32Array(numBars);
+  const barCounts = new Uint16Array(numBars);
+  for (let b = 0; b < beatGridMs.length; b++) {
+    const barIdx = Math.floor((b - barPhase + 4000) / 4);
+    if (barIdx < 0 || barIdx >= numBars) continue;
+    const f0 = Math.max(
+      0,
+      Math.min(numFrames - 1, Math.round(((beatGridMs[b] - windowCenterOffsetMs) / 1000) * frameRate))
+    );
+    const f1 = Math.min(numFrames, f0 + Math.max(4, Math.round((beatMs / 1000) * frameRate)));
+    let rmsSum = 0;
+    let maxFl = 0;
+    for (let f = f0; f < f1; f++) {
+      rmsSum += frameRms[f] / p90Rms;
+      if (flux[f] > maxFl) maxFl = flux[f] / p90Flux;
+    }
+    const meanBeatRms = rmsSum / Math.max(1, f1 - f0);
+    barEnergyArr[barIdx] += Math.min(1.4, meanBeatRms * 0.65 + maxFl * 0.35);
+    barCounts[barIdx]++;
+  }
+  for (let i = 0; i < numBars; i++) {
+    barEnergyArr[i] = barCounts[i] > 0 ? barEnergyArr[i] / barCounts[i] : 0.5;
+  }
+
+  // Helper: evaluate genuine transient prominence inside ±radiusMs of a grid slot!
   const localWinRad = Math.max(10, Math.round(frameRate * 0.65));
   const evaluateSlot = (
     slotMs: number,
@@ -455,35 +484,55 @@ export function analyzeAudioAndGenerateCharts(
 
     const targetF = Math.round(((slotMs - windowCenterOffsetMs) / 1000) * frameRate);
     const radF = Math.max(2, Math.round((radiusMs / 1000) * frameRate));
-    const fStart = Math.max(3, targetF - radF);
-    const fEnd = Math.min(numFrames - 4, targetF + radF);
+    const fStart = Math.max(4, targetF - radF);
+    const fEnd = Math.min(numFrames - 5, targetF + radF);
     if (fStart >= fEnd) return null;
 
-    // Pick strongest flux peak inside radius (prefer genuine local maximum!)
+    // Require genuine local peak (strictly above at least one neighbor) across total, drum, or melodic envelope
     let peakF = -1;
     let peakVal = -1;
     for (let f = fStart; f <= fEnd; f++) {
-      if (flux[f] >= flux[f - 1] && flux[f] >= flux[f + 1] && flux[f] > peakVal) {
+      const isTotalPeak =
+        flux[f] >= flux[f - 1] &&
+        flux[f] >= flux[f + 1] &&
+        (flux[f] > flux[f - 1] || flux[f] > flux[f + 1]);
+      const isDrumPeak =
+        drumEnv[f] >= drumEnv[f - 1] &&
+        drumEnv[f] >= drumEnv[f + 1] &&
+        (drumEnv[f] > drumEnv[f - 1] || drumEnv[f] > drumEnv[f + 1]) &&
+        drumEnv[f] > p90Flux * 0.16;
+      const isMelPeak =
+        melEnv[f] >= melEnv[f - 1] &&
+        melEnv[f] >= melEnv[f + 1] &&
+        (melEnv[f] > melEnv[f - 1] || melEnv[f] > melEnv[f + 1]) &&
+        melEnv[f] > p90Flux * 0.14;
+      if ((isTotalPeak || isDrumPeak || isMelPeak) && flux[f] > peakVal) {
         peakVal = flux[f];
         peakF = f;
       }
     }
-    // If no sharp local maximum inside tight window, check center frame for strong sustained beat
+
+    // Never place fast subdivisions (1/8, 1/16, triplet) without an actual transient peak!
+    // On quarter beats (subIndex === 0), allow fallback ONLY on a crisp step-onset above preceding valley.
     if (peakF < 0) {
-      for (let f = fStart; f <= fEnd; f++) {
-        if (flux[f] > peakVal) {
-          peakVal = flux[f];
-          peakF = f;
-        }
+      if (subIndex !== 0) return null;
+      let maxF = fStart;
+      for (let f = fStart + 1; f <= fEnd; f++) {
+        if (flux[f] > flux[maxF]) maxF = f;
       }
+      const preMin = Math.min(flux[maxF - 2], flux[maxF - 3], flux[maxF - 4]);
+      if (flux[maxF] < preMin * 1.65 || flux[maxF] < p90Flux * 0.35) return null;
+      peakF = maxF;
+      peakVal = flux[maxF];
     }
-    if (peakF < 0) return null;
 
     const rmsHere = frameRms[peakF];
     const rmsRatio = rmsHere / p90Rms;
-    if (rmsRatio < 0.08 && peakVal < p90Flux * 0.15) return null;
+    // Reject silent rests and flat sustained pads with no real transient attack!
+    if (peakVal < p96Flux * 0.085) return null;
+    if (rmsRatio < 0.09 && peakVal < p96Flux * 0.14) return null;
 
-    // Local mean flux (±0.65s) WITHOUT dividing by exploding chorus std!
+    // Local mean flux (±0.65s) + Valley floor (±23..70ms) -> true peak prominence!
     const w0 = Math.max(0, peakF - localWinRad);
     const w1 = Math.min(numFrames, peakF + localWinRad + 1);
     const cnt = w1 - w0;
@@ -491,7 +540,21 @@ export function analyzeAudioAndGenerateCharts(
     const localMeanDrum = (prefDrum[w1] - prefDrum[w0]) / cnt;
     const localMeanMel = (prefMel[w1] - prefMel[w0]) / cnt;
 
-    const salience = peakVal / Math.max(p90Flux * 0.18, localMeanFlux * 0.85 + p90Flux * 0.1);
+    let preValley = peakVal;
+    let postValley = peakVal;
+    for (let d = 2; d <= 5; d++) {
+      if (peakF - d >= 0 && flux[peakF - d] < preValley) preValley = flux[peakF - d];
+      if (peakF + d < numFrames && flux[peakF + d] < postValley) postValley = flux[peakF + d];
+    }
+    const localMin = (preValley + postValley) * 0.5;
+    const rawProminence = Math.max(0, peakVal - localMin * 0.7);
+    const prominence =
+      rawProminence / Math.max(p90Flux * 0.14, localMeanFlux * 0.78 + p90Flux * 0.08);
+
+    const energySalience =
+      peakVal / Math.max(p90Flux * 0.18, localMeanFlux * 0.88 + p90Flux * 0.1);
+    const salience = prominence * 0.78 + energySalience * 0.34;
+
     const dPeak = Math.max(drumEnv[peakF - 1], drumEnv[peakF], drumEnv[peakF + 1]);
     const mPeak = Math.max(melEnv[peakF - 1], melEnv[peakF], melEnv[peakF + 1]);
     const drumSalience = dPeak / Math.max(p90Flux * 0.14, localMeanDrum * 0.85 + p90Flux * 0.08);
@@ -513,6 +576,17 @@ export function analyzeAudioAndGenerateCharts(
     if (kVal >= sVal && kVal >= mVal * 0.72 && kVal > 0.2) role = 'kick';
     else if (sVal >= mVal * 0.75 && sVal > 0.22) role = 'snare';
 
+    // Smooth 3-frame weighted pitch to avoid per-frame harmonic jitter
+    const mw0 = melEnv[peakF - 1] + 0.01;
+    const mw1 = melEnv[peakF] * 2.0 + 0.02;
+    const mw2 = melEnv[peakF + 1] + 0.01;
+    const smoothPitch =
+      (melPitchArr[peakF - 1] * mw0 + melPitchArr[peakF] * mw1 + melPitchArr[peakF + 1] * mw2) /
+      (mw0 + mw1 + mw2);
+
+    const barEnergy =
+      barIndex >= 0 && barIndex < barEnergyArr.length ? barEnergyArr[barIndex] : 0.5;
+
     return {
       timeMs: snappedMs,
       frameIdx: peakF,
@@ -522,10 +596,12 @@ export function analyzeAudioAndGenerateCharts(
       barIndex,
       role,
       salience,
+      prominence,
       drumSalience,
       melSalience,
-      melodyPitch: Math.min(1, Math.max(0, melPitchArr[peakF])),
+      melodyPitch: Math.min(1, Math.max(0, smoothPitch)),
       rmsRatio,
+      barEnergy,
     };
   };
 
@@ -544,15 +620,15 @@ export function analyzeAudioAndGenerateCharts(
     return true;
   };
 
-  // 6. Build Musical Charts for Normal, Hard, and Merciless directly from Real Grid Slots!
+  // 6. Build Musical Charts for Normal, Hard, and Merciless directly from Real Prominence-Gated Slots!
   const buildDifficultyChart = (diff: Difficulty): BeatNote[] => {
     const chosen: GridSlot[] = [];
     const minGapMs =
       diff === 'normal'
-        ? Math.max(230, beatMs * 0.44)
+        ? Math.max(225, beatMs * 0.43)
         : diff === 'hard'
-        ? Math.max(140, beatMs * 0.23)
-        : Math.max(90, beatMs * 0.21);
+        ? Math.max(135, beatMs * 0.23)
+        : Math.max(88, beatMs * 0.21);
 
     let lastTimeMs = 600;
 
@@ -565,7 +641,6 @@ export function analyzeAudioAndGenerateCharts(
       const beatInBar = (b - barPhase + 4000) % 4;
       const barIndex = Math.floor((b - barPhase + 4000) / 4);
 
-      // Evaluate straight 16ths vs triplet swing on this beat
       const sQuarter = evaluateSlot(b0, 26, 0, beatInBar, barIndex);
       const sEighth = evaluateSlot(b0 + span * 0.5, 22, 2, beatInBar, barIndex);
       const s16a = diff !== 'normal' ? evaluateSlot(b0 + span * 0.25, 16, 1, beatInBar, barIndex) : null;
@@ -588,43 +663,61 @@ export function analyzeAudioAndGenerateCharts(
         if (!slot) continue;
         if (slot.timeMs - lastTimeMs < minGapMs) continue;
 
+        // Quiet breakdown / verse sections demand cleaner transients; dense choruses reward punch!
+        const isQuietSection = slot.barEnergy < 0.44;
+        const isChorusSection = slot.barEnergy >= 0.68;
+        const secBias = isQuietSection ? 0.22 : isChorusSection ? -0.06 : 0;
+
         let accept = false;
         if (slot.subIndex === 0) {
-          // On the main beat (1, 2, 3, 4): accept if drums OR vocal/melody hit clearly
           if (diff === 'normal') {
             accept =
               beatInBar === 0 || beatInBar === 2
-                ? slot.salience >= 0.72 || slot.rmsRatio >= 0.25
-                : slot.salience >= 0.92 || slot.drumSalience >= 0.95;
+                ? slot.prominence >= 0.34 + secBias && (slot.salience >= 0.7 + secBias || slot.drumSalience >= 0.85)
+                : slot.prominence >= 0.58 + secBias && (slot.salience >= 0.94 + secBias || slot.drumSalience >= 0.98);
           } else if (diff === 'hard') {
-            accept = slot.salience >= 0.62 || slot.drumSalience >= 0.78 || slot.melSalience >= 0.92;
+            accept =
+              slot.prominence >= 0.28 + secBias * 0.8 &&
+              (slot.salience >= 0.64 + secBias || slot.drumSalience >= 0.78 || slot.melSalience >= 0.9);
           } else {
-            accept = slot.salience >= 0.52 || slot.drumSalience >= 0.65 || slot.melSalience >= 0.8;
+            accept =
+              slot.prominence >= 0.24 + secBias * 0.6 &&
+              (slot.salience >= 0.54 + secBias || slot.drumSalience >= 0.68 || slot.melSalience >= 0.78);
           }
         } else if (slot.subIndex === 2) {
-          // 8th-note upbeat ("&") — crucial for J-Pop/Rock chorus melody & hip-hop bounce!
+          // 8th-note upbeat ("&"): only when an audible transient prominence exists!
           if (diff === 'normal') {
             accept =
-              slot.salience >= 1.85 &&
+              isChorusSection &&
+              slot.prominence >= 0.92 &&
+              slot.salience >= 1.5 &&
               (beatInBar === 1 || beatInBar === 3) &&
-              (slot.melSalience >= 1.65 || slot.drumSalience >= 1.65) &&
-              slot.rmsRatio >= 0.5;
+              (slot.melSalience >= 1.4 || slot.drumSalience >= 1.4) &&
+              slot.rmsRatio >= 0.42;
           } else if (diff === 'hard') {
-            accept = slot.salience >= 0.92 || slot.melSalience >= 1.08 || slot.drumSalience >= 1.05;
+            accept =
+              slot.prominence >= 0.48 + secBias &&
+              (slot.salience >= 0.88 + secBias || slot.melSalience >= 1.02 || slot.drumSalience >= 1.0);
           } else {
-            accept = slot.salience >= 0.68 || slot.melSalience >= 0.82 || slot.drumSalience >= 0.8;
+            accept =
+              slot.prominence >= 0.34 + secBias * 0.8 &&
+              (slot.salience >= 0.66 + secBias || slot.melSalience >= 0.78 || slot.drumSalience >= 0.76);
           }
         } else {
-          // 16th-note or Triplet subdivisions ("e", "a", swing): strictly require genuine fast audio transients!
-          if (diff === 'hard') {
+          // 16th-note or Triplet subdivisions: strictly require sharp prominence on top of groove!
+          if (isQuietSection && diff === 'hard') {
+            accept = false;
+          } else if (diff === 'hard') {
             accept =
-              slot.salience >= 1.32 &&
-              (slot.drumSalience >= 1.28 || slot.melSalience >= 1.35) &&
-              slot.rmsRatio >= 0.45;
+              slot.prominence >= 0.78 &&
+              slot.salience >= 1.24 &&
+              (slot.drumSalience >= 1.22 || slot.melSalience >= 1.3) &&
+              slot.rmsRatio >= 0.4;
           } else if (diff === 'merciless') {
             accept =
-              (slot.salience >= 0.96 || slot.drumSalience >= 1.02 || slot.melSalience >= 1.08) &&
-              slot.rmsRatio >= 0.25;
+              slot.prominence >= (isQuietSection ? 0.86 : 0.56) &&
+              (slot.salience >= 0.94 + secBias || slot.drumSalience >= 0.98 || slot.melSalience >= 1.04) &&
+              slot.rmsRatio >= 0.24;
           }
         }
 
@@ -635,15 +728,16 @@ export function analyzeAudioAndGenerateCharts(
       }
     }
 
-    // ==================== EXPRESSIVE MELODIC + RHYTHMIC 4-COLUMN CHOREOGRAPHER ====================
+    // ==================== MUSICAL PHRASE & GRAMMAR 4-COLUMN CHOREOGRAPHER ====================
     const notes: BeatNote[] = [];
     let idCounter = 1;
-    let prevLane: 0 | 1 | 2 | 3 = 3;
-    let prevHand: 0 | 1 = 1;
+    let prevLane: 0 | 1 | 2 | 3 = 0;
+    let prevHand: 0 | 1 = 0;
     let sameHandStreak = 0;
-    let lastLeftLane: 0 | 1 = 1;
-    let lastRightLane: 2 | 3 = 2;
-    let prevPitch = 0.5;
+    let lastLeftLane: 0 | 1 = 0;
+    let lastRightLane: 2 | 3 = 3;
+    let prevPitch = chosen.length > 0 ? chosen[0].melodyPitch : 0.5;
+    let melDir: -1 | 1 = 1;
     const colCounts = [0, 0, 0, 0];
     let lastShiftMs = 6000;
     let lastTheurgyMs = 10000;
@@ -655,57 +749,75 @@ export function analyzeAudioAndGenerateCharts(
       const dtPrev = c.timeMs - prevTime;
       const dtNext = nextTime - c.timeMs;
 
-      const leftTotal = colCounts[0] + colCounts[1];
-      const rightTotal = colCounts[2] + colCounts[3];
       const dPitch = c.melodyPitch - prevPitch;
       prevPitch = c.melodyPitch;
+      // 2-bar musical phrase anchor flips Left <-> Right cleanly across phrases
+      const grooveAnchor: 0 | 1 = (Math.floor(c.barIndex / 2) % 2) as 0 | 1;
 
       let lane: 0 | 1 | 2 | 3;
 
-      if (c.isDownbeat && c.role === 'kick') {
-        // Strong bar downbeat kick -> outer anchor (0 or 3) opposite to previous hand
-        lane = prevHand === 0 ? 3 : 0;
-      } else if (dtPrev < 210 || sameHandStreak >= 2) {
-        // Rapid 16ths/8ths or 2 hits on one thumb -> switch hands, steering column by melody contour!
-        const nextHand: 0 | 1 = prevHand === 0 ? 1 : 0;
-        if (nextHand === 0) {
-          if (dPitch > 0.08 && lastLeftLane !== 0) lane = 0;
-          else if (dPitch < -0.08 && lastLeftLane !== 1) lane = 1;
-          else lane = lastLeftLane === 0 ? 1 : 0;
+      if (c.isDownbeat) {
+        // Bar Downbeat: strong outer anchor following 2-bar phrase arc
+        const target = grooveAnchor === 0 ? 0 : 3;
+        lane = target === prevLane && dtPrev < 360 ? (target === 0 ? 3 : 0) : target;
+      } else if (dtPrev < 188) {
+        // Rapid 16th-note fills / runs -> structured directional staircase or 2-hand trill!
+        if (Math.abs(dPitch) > 0.04) {
+          melDir = dPitch > 0 ? 1 : -1;
+          let cand = prevLane + melDir;
+          if (cand < 0) cand = 1;
+          if (cand > 3) cand = 2;
+          lane = cand as 0 | 1 | 2 | 3;
         } else {
-          if (dPitch < -0.08 && lastRightLane !== 3) lane = 3;
-          else if (dPitch > 0.08 && lastRightLane !== 2) lane = 2;
-          else lane = lastRightLane === 3 ? 2 : 3;
+          // Crisp cross-hand trill / roll
+          if (prevHand === 0) {
+            lane = lastRightLane === 2 ? 3 : 2;
+          } else {
+            lane = lastLeftLane === 1 ? 0 : 1;
+          }
         }
-      } else if (c.role === 'melody' && Math.abs(dPitch) > 0.09) {
-        // Follow real vocal / synth pitch contour smoothly! (Higher pitch moves left 3->2->1->0, lower moves right)
-        const dir = dPitch > 0 ? -1 : 1;
-        let cand = prevLane + dir;
-        if (cand < 0) cand = 1;
-        if (cand > 3) cand = 2;
-        lane = cand as 0 | 1 | 2 | 3;
-      } else if (c.role === 'snare') {
-        // Snare backbeat on contrasting hand
-        if (leftTotal <= rightTotal + 2) {
-          lane = lastLeftLane === 0 ? 1 : 0;
+      } else if (c.beatInBar === 2 && c.subIndex === 0 && c.role === 'kick') {
+        // Beat 3 Kick: complementary outer anchor across the highway
+        lane = grooveAnchor === 0 ? 3 : 0;
+      } else if (c.role === 'snare' && (c.beatInBar === 1 || c.beatInBar === 3)) {
+        // Snare Backbeat on Beats 2 & 4: tight inner pocket (1 / 2) alternating against previous hand
+        lane = prevHand === 0 ? 2 : 1;
+      } else if (c.role === 'melody') {
+        if (Math.abs(dPitch) > 0.048) {
+          // Vocal / Lead melody motion: clean +/-1 column step following pitch rise/fall
+          melDir = dPitch > 0 ? 1 : -1;
+          let cand = prevLane + melDir;
+          if (cand < 0) {
+            melDir = 1;
+            cand = 1;
+          } else if (cand > 3) {
+            melDir = -1;
+            cand = 2;
+          }
+          lane = cand as 0 | 1 | 2 | 3;
         } else {
-          lane = lastRightLane === 2 ? 3 : 2;
+          // Repeated vocal note: tidy call-and-response step on adjacent inner or opposite hand
+          if (sameHandStreak >= 2) {
+            lane = prevHand === 0 ? (lastRightLane === 3 ? 2 : 3) : lastLeftLane === 0 ? 1 : 0;
+          } else {
+            const pairMap: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 1, 1: 2, 2: 1, 3: 2 };
+            lane = pairMap[prevLane];
+          }
         }
-      } else if (c.role === 'kick') {
-        lane = rightTotal <= leftTotal + 2 ? (lastRightLane === 3 ? 2 : 3) : (lastLeftLane === 0 ? 1 : 0);
       } else {
-        // Balance 4 columns naturally
-        let minCol = 0;
-        for (let k = 1; k < 4; k++) {
-          if (colCounts[k] < colCounts[minCol]) minCol = k;
+        // Off-beat / syncopated percussion groove: clean alternating hand pocket
+        if (prevHand === 0) {
+          lane = grooveAnchor === 0 ? 2 : lastRightLane === 2 ? 3 : 2;
+        } else {
+          lane = grooveAnchor === 0 ? (lastLeftLane === 1 ? 0 : 1) : 1;
         }
-        lane = minCol as 0 | 1 | 2 | 3;
       }
 
-      // Anti-jack protection (no repeated single column inside 320ms)
-      if (lane === prevLane && dtPrev < 320) {
-        const shift: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 1, 1: 2, 2: 1, 3: 2 };
-        lane = shift[lane];
+      // Anti-jack & Anti-spam protection: never repeat same lane under 310ms or stack 3+ same-hand hits
+      if (lane === prevLane && dtPrev < 310) {
+        lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
+      } else if ((lane < 2 ? 0 : 1) === prevHand && sameHandStreak >= 2 && dtPrev < 380) {
+        lane = prevHand === 0 ? (lastRightLane === 3 ? 2 : 3) : lastLeftLane === 0 ? 1 : 0;
       }
 
       const hand: 0 | 1 = lane < 2 ? 0 : 1;
@@ -752,9 +864,10 @@ export function analyzeAudioAndGenerateCharts(
       // Crisp 2-hand Chord only on genuine heavy chorus downbeats/backbeats (not random spam)
       const bigChorusHit =
         c.subIndex === 0 &&
-        (diff === 'merciless' ? (c.isDownbeat || c.role === 'snare') : c.isDownbeat) &&
-        c.salience >= (diff === 'hard' ? 1.55 : 1.32) &&
-        c.rmsRatio >= 0.55;
+        c.barEnergy >= 0.64 &&
+        (diff === 'merciless' ? c.isDownbeat || c.role === 'snare' : c.isDownbeat) &&
+        c.salience >= (diff === 'hard' ? 1.52 : 1.3) &&
+        c.rmsRatio >= 0.52;
 
       if (diff !== 'normal' && bigChorusHit && dtPrev >= 230 && dtNext >= 220) {
         const partnerMap: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 3, 1: 2, 2: 1, 3: 0 };

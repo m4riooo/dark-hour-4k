@@ -310,11 +310,11 @@ class P3RAudioEngine {
 
     src.onended = () => {
       if (this.playing && this.currentSource === src) {
-        const elapsed = this.getCurrentTimeSec();
-        if (this.currentBuffer && elapsed >= this.currentBuffer.duration - 0.25) {
-          this.playing = false;
-          this.onEndedCallback?.();
-        }
+        // stopSourceNodeOnly / pauseSong clear src.onended & currentSource, so arriving here
+        // always means natural end-of-buffer (even when Bluetooth/driver latency > 0.25s).
+        this.playing = false;
+        this.currentSource = null;
+        this.onEndedCallback?.();
       }
     };
 
