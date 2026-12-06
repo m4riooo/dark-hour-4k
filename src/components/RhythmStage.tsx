@@ -9,6 +9,7 @@ import {
   UserSettings,
 } from '../types';
 import { audioEngine } from '../audio/audioEngine';
+import { DEFAULT_KEYBINDS, formatKeyLabel } from '../utils/keybinds';
 import {
   createScreenShatterShards,
   drawAllOutAttackFinale,
@@ -539,13 +540,12 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     }
   }, []);
 
-  // PC keyboard: D F J K
+  // PC keyboard: custom 4K keybinds (with fallback to D F J K)
   useEffect(() => {
     const keyToLane = (code: string): 0 | 1 | 2 | 3 | null => {
-      if (code === 'KeyD') return 0;
-      if (code === 'KeyF') return 1;
-      if (code === 'KeyJ') return 2;
-      if (code === 'KeyK') return 3;
+      const binds = settingsRef.current.keybinds || DEFAULT_KEYBINDS;
+      const idx = binds.indexOf(code);
+      if (idx >= 0 && idx <= 3) return idx as 0 | 1 | 2 | 3;
       return null;
     };
 
@@ -936,7 +936,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       ctx.fill();
       ctx.stroke();
 
-      const pcLabels = ['D', 'F', 'J', 'K'];
+      const pcLabels = (cfg.keybinds || DEFAULT_KEYBINDS).map(formatKeyLabel);
       const touchLabels = ['1', '2', '3', '4'];
       const touchZones: [number, number][] = [
         [6, div1],
@@ -1402,8 +1402,9 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
             <div className="p3r-tag">TARTARUS PAUSE MENU</div>
             <h2>PAUSA</h2>
             <p className="pause-hint">
-              iPhone: toque nos pads 1 · 2 · 3 · 4 | PC: D · F · J · K — o THEURGY ativa sozinho
-              quando a barra enche.
+              iPhone: toque nos pads 1 · 2 · 3 · 4 | PC:{' '}
+              {(settings.keybinds || DEFAULT_KEYBINDS).map(formatKeyLabel).join(' · ')} — o THEURGY
+              ativa sozinho quando a barra enche.
             </p>
             <div className="pause-volume-grid">
               <label className="setting-row">

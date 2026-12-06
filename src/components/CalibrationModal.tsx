@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, Check, Sparkles, X } from 'lucide-react';
 import { HitSoundMode, UserSettings } from '../types';
 import { audioEngine } from '../audio/audioEngine';
+import { formatKeyLabel, KEYBIND_PRESETS } from '../utils/keybinds';
 
 interface CalibrationModalProps {
   settings: UserSettings;
@@ -17,7 +18,38 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
   const [testingBeat, setTestingBeat] = useState(false);
   const [samples, setSamples] = useState<number[]>([]);
   const [beatPulse, setBeatPulse] = useState(false);
+  const [listeningLane, setListeningLane] = useState<number | null>(null);
   const beatTimesRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    if (listeningLane === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape') {
+        setListeningLane(null);
+        return;
+      }
+      if (e.code === 'Tab' || e.code === 'Enter') return;
+
+      const nextKeys: [string, string, string, string] = [...settings.keybinds] as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      const existingIdx = nextKeys.indexOf(e.code);
+      if (existingIdx !== -1 && existingIdx !== listeningLane) {
+        nextKeys[existingIdx] = nextKeys[listeningLane];
+      }
+      nextKeys[listeningLane] = e.code;
+      onChange({ ...settings, keybinds: nextKeys });
+      audioEngine.playUiSelect();
+      setListeningLane(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [listeningLane, onChange, settings]);
 
   useEffect(() => {
     if (!testingBeat) return;
@@ -192,6 +224,47 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
               />
               <span>Modo Sem Falha (não dá Game Over se o HP zerar)</span>
             </label>
+
+            <div className="setting-row keybind-section">
+              <span>Teclas do PC (clique e aperte a nova tecla)</span>
+              <div className="keybind-grid">
+                {[0, 1, 2, 3].map((lane) => (
+                  <button
+                    key={lane}
+                    type="button"
+                    className={`keybind-box ${listeningLane === lane ? 'listening' : ''}`}
+                    onClick={() => setListeningLane(listeningLane === lane ? null : lane)}
+                  >
+                    <small>Pista {lane + 1}</small>
+                    <strong>
+                      {listeningLane === lane
+                        ? '...'
+                        : formatKeyLabel(settings.keybinds[lane])}
+                    </strong>
+                  </button>
+                ))}
+              </div>
+              <div className="keybind-presets">
+                {KEYBIND_PRESETS.map((p) => {
+                  const active =
+                    p.keys.every((k, i) => settings.keybinds[i] === k);
+                  return (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className={`diff-pill ${active ? 'active' : ''}`}
+                      onClick={() => {
+                        setListeningLane(null);
+                        onChange({ ...settings, keybinds: [...p.keys] });
+                        audioEngine.playUiSelect();
+                      }}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           <div className="calib-tester">

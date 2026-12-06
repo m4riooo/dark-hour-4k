@@ -18,10 +18,12 @@ import {
 import { BeatNote, Difficulty, NoteType, SongTrack } from '../types';
 import { audioEngine } from '../audio/audioEngine';
 import { analyzeAudioAndGenerateCharts } from '../audio/beatDetector';
+import { DEFAULT_KEYBINDS, formatKeyLabel } from '../utils/keybinds';
 
 interface BeatmapEditorProps {
   song: SongTrack;
   difficulty: Difficulty;
+  keybinds?: [string, string, string, string];
   onSaveChart: (difficulty: Difficulty, updatedNotes: BeatNote[]) => void;
   onBack: () => void;
 }
@@ -29,7 +31,6 @@ interface BeatmapEditorProps {
 type SnapDiv = 1 | 2 | 4 | 0; // 1 = 1/4, 2 = 1/8, 4 = 1/16, 0 = Free
 
 const LANE_COLORS = ['#00e5ff', '#84ff9f', '#84ff9f', '#00e5ff'] as const;
-const LANE_LABELS = ['1 · D', '2 · F', '3 · J', '4 · K'] as const;
 const RULER_H = 24;
 
 function formatTime(sec: number): string {
@@ -42,9 +43,14 @@ function formatTime(sec: number): string {
 export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
   song,
   difficulty,
+  keybinds = DEFAULT_KEYBINDS,
   onSaveChart,
   onBack,
 }) => {
+  const laneLabels = useMemo(
+    () => keybinds.map((k, idx) => `${idx + 1} · ${formatKeyLabel(k)}`),
+    [keybinds]
+  );
   const [editDiff, setEditDiff] = useState<Difficulty>(difficulty);
   const [notes, setNotes] = useState<BeatNote[]>(() =>
     [...(song.charts[difficulty] || [])].sort((a, b) => a.timeMs - b.timeMs)
@@ -255,14 +261,14 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
         seekToMs(playheadRef.current + beatMs);
         return;
       }
-      if (e.code === 'KeyD') addLiveNote(0);
-      if (e.code === 'KeyF') addLiveNote(1);
-      if (e.code === 'KeyJ') addLiveNote(2);
-      if (e.code === 'KeyK') addLiveNote(3);
+      const bindIdx = keybinds.indexOf(e.code);
+      if (bindIdx >= 0 && bindIdx <= 3) {
+        addLiveNote(bindIdx as 0 | 1 | 2 | 3);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [addLiveNote, beatMs, commitNotes, handleUndo, seekToMs, selectedNoteId, togglePlayPause]);
+  }, [addLiveNote, beatMs, commitNotes, handleUndo, keybinds, seekToMs, selectedNoteId, togglePlayPause]);
 
   // Main 60fps Canvas Render Loop (Waveform + Beat Grid + 4 Lanes + Playhead + Guide Hitsounds)
   useEffect(() => {
@@ -436,7 +442,7 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
             ctx.fillRect(4, trackTop + l * laneH + 4, 48, 18);
             ctx.fillStyle = LANE_COLORS[l];
             ctx.font = '800 10px "Chakra Petch", sans-serif';
-            ctx.fillText(LANE_LABELS[l], 8, trackTop + l * laneH + 16);
+            ctx.fillText(laneLabels[l], 8, trackTop + l * laneH + 16);
           }
 
           // 6. Center Playhead Needle
@@ -464,7 +470,7 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [beatMs, durationMs, gridOffsetMs, guideHitsound, peaks, pxPerSec, selectedNoteId, snapDiv]);
+  }, [beatMs, durationMs, gridOffsetMs, guideHitsound, laneLabels, peaks, pxPerSec, selectedNoteId, snapDiv]);
 
   // Pointer coordinate helpers for mouse & touch editing on the Waveform Canvas
   const pointerToCoords = (clientX: number, clientY: number) => {
@@ -774,7 +780,7 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
               }}
               onMouseDown={() => addLiveNote(lane)}
             >
-              {LANE_LABELS[lane]}
+              {laneLabels[lane]}
             </button>
           ))}
         </div>

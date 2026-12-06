@@ -1315,3 +1315,53 @@ body,
 .danger-tag {
   color: #ff4d6d !important;
 }
+
+.keybind-section {
+  margin-top: 6px;
+}
+
+.keybind-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.keybind-box {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1.5px solid rgba(0, 229, 255, 0.45);
+  color: #f8fafc;
+  padding: 6px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.keybind-box small {
+  font-size: 0.62rem;
+  color: #94a3b8;
+}
+
+.keybind-box strong {
+  font-size: 0.92rem;
+  color: var(--p3-cyan);
+}
+
+.keybind-box.listening {
+  border-color: var(--p3-gold);
+  background: rgba(255, 224, 71, 0.16);
+}
+
+.keybind-box.listening strong {
+  color: var(--p3-gold);
+}
+
+.keybind-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}

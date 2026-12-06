@@ -70,4 +70,5 @@ export interface UserSettings {
   hitSoundMode: HitSoundMode;
   showTouchHints: boolean;
   noFail: boolean;
+  keybinds: [string, string, string, string];
 }

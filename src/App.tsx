@@ -35,6 +35,7 @@ import { RhythmStage } from './components/RhythmStage';
 import { ResultScreen } from './components/ResultScreen';
 import { BeatmapEditor } from './components/BeatmapEditor';
 import { CalibrationModal } from './components/CalibrationModal';
+import { DEFAULT_KEYBINDS, formatKeyLabel } from './utils/keybinds';
 
 type ScreenState = 'hub' | 'play' | 'result' | 'editor';
 
@@ -50,6 +51,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   hitSoundMode: 'soft',
   showTouchHints: true,
   noFail: false,
+  keybinds: DEFAULT_KEYBINDS,
 };
 
 // Keeps the old key format so records saved before this update still count
@@ -519,7 +521,7 @@ export const App: React.FC = () => {
                 </div>
                 <div className="track-footer">
                   <p className="controls-hint">
-                    PC: D · F · J · K &nbsp;|&nbsp; iPhone: pads 1 · 2 · 3 · 4
+                    PC: {settings.keybinds.map(formatKeyLabel).join(' · ')} &nbsp;|&nbsp; iPhone: pads 1 · 2 · 3 · 4
                     <br />
                     <button
                       type="button"
@@ -567,6 +569,7 @@ export const App: React.FC = () => {
         <BeatmapEditor
           song={selectedSong}
           difficulty={difficulty}
+          keybinds={settings.keybinds}
           onSaveChart={handleSaveEditedChart}
           onBack={() => setScreen('hub')}
         />
