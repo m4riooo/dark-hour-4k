@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 8;
+export const CURRENT_CHART_VERSION = 9;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -106,13 +106,14 @@ interface GridSlot {
 }
 
 /**
- * Auto-Beatmap v8 ("4-Bar Motif Consensus + Repeatable Phrase Echo + Musical Contour"):
- * 1. Uses 512-pt SuperFlux across 24 perceptual bands to separate Kick, Snare, and Vocal/Lead transients.
- * 2. Unbiased continuous tempo detection (0.02 BPM refinement over up to 240s) eliminates late-song drift.
- * 3. Detects real intro beat/hook start & outro fadeout cutoff (skipping drumless SFX/ambient intros like Move Your Feet).
- * 4. Computes 4-bar rhythmic consensus at every 16th position so repeating chorus grooves lock cleanly without jitter.
- * 5. Choreographs 4 columns via 2-bar/4-bar Phrase Echo motifs, section-normalized melodic pitch staircases,
- *    and natural 2-hit double-taps on repeated vocal/drum notes instead of random lane scattering.
+ * Auto-Beatmap v9 ("4/4 Meter Contrast BPM + Dynamic Bar Budgeting + Phrase Wave Choreography"):
+ * 1. Uses 512-pt SuperFlux across 24 perceptual bands + 4/4 grid contrast over [x1, x0.5, x2, x4/3, x3/4]
+ *    so 3/4 poly-harmonics (e.g. 96.5 vs 129 BPM, 84 vs 112 BPM) never steal true tempo.
+ * 2. Skips non-beat SFX/bird intros cleanly and cuts trailing outro fadeouts.
+ * 3. Uses dynamic Top-K per-bar onset budgeting + prevents orphaned 3/16 stumbles so brickwalled MP3s
+ *    breathe in verses and explode musically in choruses without endless 16th-note walls.
+ * 4. Replaces noisy single-frame FFT centroid lane picking with readable 4-bar Phrase Wave / Staircase /
+ *    Drum-Pocket choreography + 2-bar Motif Echo & Turnaround mirroring.
  */
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
@@ -335,22 +336,94 @@ export function analyzeAudioAndGenerateCharts(
     }
   }
 
-  // Octave / Half-time check: compare coarseBestBpm vs /2 and *2 if inside [82, 176]
-  const octaveCandidates = [coarseBestBpm];
-  if (coarseBestBpm * 0.5 >= 82) octaveCandidates.push(coarseBestBpm * 0.5);
-  if (coarseBestBpm * 2 <= 176) octaveCandidates.push(coarseBestBpm * 2);
+  // Harmonic & 4/4 Meter Disambiguation: check x1, x0.5, x2, x4/3, x3/4 via real On-Beat vs Off-Beat contrast!
+  // Eliminates 3/4 polyrhythm traps (e.g. locking 96.5 instead of 129 BPM, or 84 instead of 112 BPM)!
+  const rawCands = [
+    coarseBestBpm,
+    coarseBestBpm * 0.5,
+    coarseBestBpm * 2,
+    (coarseBestBpm * 4) / 3,
+    (coarseBestBpm * 3) / 4,
+  ];
+  const octaveCandidates: number[] = [];
+  for (const c of rawCands) {
+    if (c >= 82 && c <= 176 && !octaveCandidates.some((x) => Math.abs(x - c) < 1.5)) {
+      octaveCandidates.push(c);
+    }
+  }
+  if (octaveCandidates.length === 0) octaveCandidates.push(coarseBestBpm);
 
-  // Pick candidate with strongest Kick/Snare beat alternation & score
+  const meterStartMs = Math.min(20000, buffer.duration * 250);
+  const meterEndMs = Math.min(buffer.duration * 1000 - 2000, meterStartMs + 42000);
+  const candMetrics: { cand: number; comb: number; linContrast: number }[] = [];
+  for (const baseCand of octaveCandidates) {
+    let bestSubBpm = baseCand;
+    let bestSubContrast = -1e9;
+    // Test ±0.4 BPM micro-steps over a 42s window so slight rounding drift cannot ruin grid contrast!
+    for (let db = -0.4; db <= 0.41; db += 0.4) {
+      const cand = baseCand + db;
+      const bMs = 60000 / cand;
+      for (let p = 0; p < 16; p++) {
+        const phi = (p / 16) * bMs;
+        let onSum = 0;
+        let offSum = 0;
+        let kickEven = 0;
+        let kickOdd = 0;
+        let cnt = 0;
+        let beatIdx = 0;
+        for (let t = meterStartMs + phi; t < meterEndMs; t += bMs) {
+          const fOn = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
+          const fHalf = Math.round(((t + bMs * 0.5 - windowCenterOffsetMs) / 1000) * frameRate);
+          const fQ1 = Math.round(((t + bMs * 0.25 - windowCenterOffsetMs) / 1000) * frameRate);
+          const fQ3 = Math.round(((t + bMs * 0.75 - windowCenterOffsetMs) / 1000) * frameRate);
+          if (fOn < 3 || fQ3 >= numFrames - 3) break;
+
+          const rOn = Math.max(
+            Math.max(0, frameRms[fOn] - frameRms[fOn - 2]),
+            Math.max(0, frameRms[fOn + 1] - frameRms[fOn - 1])
+          );
+          const rHalf = Math.max(
+            Math.max(0, frameRms[fHalf] - frameRms[fHalf - 2]),
+            Math.max(0, frameRms[fHalf + 1] - frameRms[fHalf - 1])
+          );
+          const r16 = Math.max(
+            Math.max(0, frameRms[fQ1] - frameRms[fQ1 - 2]),
+            Math.max(0, frameRms[fQ3] - frameRms[fQ3 - 2])
+          );
+          const pOn = rOn / p90Rms;
+          const pOff = (rHalf / p90Rms) * 0.65 + (r16 / p90Rms) * 0.35;
+
+          onSum += pOn;
+          offSum += pOff;
+          const kHit = Math.max(kickFluxArr[fOn - 1], kickFluxArr[fOn], kickFluxArr[fOn + 1]);
+          if (beatIdx % 2 === 0) kickEven += kHit;
+          else kickOdd += kHit;
+          cnt++;
+          beatIdx++;
+        }
+        if (cnt < 6) continue;
+        const contrast = (onSum - offSum * 0.52) / cnt;
+        const kickAlt = 1 + 0.14 * (Math.abs(kickEven - kickOdd) / Math.max(0.01, kickEven + kickOdd));
+        const playability = Math.exp(-0.5 * Math.pow((cand - 118) / 36, 2));
+        const linC = contrast * kickAlt * (0.78 + 0.22 * playability);
+        if (linC > bestSubContrast) {
+          bestSubContrast = linC;
+          bestSubBpm = cand;
+        }
+      }
+    }
+    candMetrics.push({ cand: bestSubBpm, comb: scoreBpmComb(bestSubBpm), linContrast: Math.max(0, bestSubContrast) });
+  }
+
+  const maxComb = Math.max(1e-6, ...candMetrics.map((m) => m.comb));
+  const maxLin = Math.max(1e-6, ...candMetrics.map((m) => m.linContrast));
   let winnerCoarse = coarseBestBpm;
   let winnerVal = -1;
-  for (const cand of octaveCandidates) {
-    const comb = scoreBpmComb(cand);
-    // Slight bias toward natural 92–154 BPM playing tempo
-    const playability = Math.exp(-0.5 * Math.pow((cand - 122) / 34, 2));
-    const v = comb * (0.72 + 0.28 * playability);
-    if (v > winnerVal) {
-      winnerVal = v;
-      winnerCoarse = cand;
+  for (const m of candMetrics) {
+    const score = (m.comb / maxComb) * 0.35 + (m.linContrast / maxLin) * 0.65;
+    if (score > winnerVal) {
+      winnerVal = score;
+      winnerCoarse = m.cand;
     }
   }
 
@@ -713,18 +786,29 @@ export function analyzeAudioAndGenerateCharts(
     return true;
   };
 
-  // 6. Build Musical Charts with 4-Bar Groove Consensus + Phrase Motif Echo!
+  // 6. Build Musical Charts with Top-K Dynamic Bar Budgeting + Phrase Wave Choreography!
   const slotPosInBar = (s: GridSlot): number =>
     s.beatInBar * 4 + (s.subIndex <= 3 ? s.subIndex : s.subIndex === 4 ? 1 : 3);
 
   const buildDifficultyChart = (diff: Difficulty): BeatNote[] => {
     interface BeatBundle {
-      beatSlots: (GridSlot | null)[];
+      barIndex: number;
+      beatInBar: number;
+      barEnergy: number;
+      sQuarter: GridSlot | null;
+      sEighth: GridSlot | null;
+      s16a: GridSlot | null;
+      s16b: GridSlot | null;
+      sTripA: GridSlot | null;
+      sTripB: GridSlot | null;
+      useTriplet: boolean;
+      allSlots: (GridSlot | null)[];
     }
     const bundles: BeatBundle[] = [];
     const secPosSums = new Map<number, Float32Array>();
     const secPosCounts = new Map<number, Uint16Array>();
-    const secPitches = new Map<number, number[]>();
+    const barSlotList = new Map<number, GridSlot[]>();
+    const allProms: number[] = [];
 
     for (let b = 0; b < beatGridMs.length - 1; b++) {
       const b0 = beatGridMs[b];
@@ -736,77 +820,75 @@ export function analyzeAudioAndGenerateCharts(
       const barIndex = Math.max(0, Math.min(numBars - 1, Math.floor((b - barPhase) / 4) + 1));
       if (barIndex < firstActiveBar || barIndex > lastActiveBar) continue;
 
-      const sQuarter = evaluateSlot(b0, 26, 0, beatInBar, barIndex);
-      const sEighth = evaluateSlot(b0 + span * 0.5, 22, 2, beatInBar, barIndex);
-      const s16a = diff !== 'normal' ? evaluateSlot(b0 + span * 0.25, 16, 1, beatInBar, barIndex) : null;
-      const s16b = diff !== 'normal' ? evaluateSlot(b0 + span * 0.75, 16, 3, beatInBar, barIndex) : null;
-      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, 15, 4, beatInBar, barIndex) : null;
-      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, 15, 5, beatInBar, barIndex) : null;
+      const sQuarter = evaluateSlot(b0, 24, 0, beatInBar, barIndex);
+      const sEighth = evaluateSlot(b0 + span * 0.5, 20, 2, beatInBar, barIndex);
+      const s16a = diff === 'merciless' ? evaluateSlot(b0 + span * 0.25, 14, 1, beatInBar, barIndex) : null;
+      const s16b = diff === 'merciless' ? evaluateSlot(b0 + span * 0.75, 14, 3, beatInBar, barIndex) : null;
+      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, 14, 4, beatInBar, barIndex) : null;
+      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, 14, 5, beatInBar, barIndex) : null;
 
-      const straightScore = (s16a?.salience ?? 0) + (s16b?.salience ?? 0);
-      const tripletScore = (sTripA?.salience ?? 0) + (sTripB?.salience ?? 0);
+      const straightScore = (s16a?.prominence ?? 0) + (s16b?.prominence ?? 0);
+      const tripletScore = (sTripA?.prominence ?? 0) + (sTripB?.prominence ?? 0);
       const useTriplet = tripletScore > straightScore * 1.28 && tripletScore > 2.2;
 
-      const beatSlots: (GridSlot | null)[] =
+      const allSlots: (GridSlot | null)[] =
         diff === 'normal'
           ? [sQuarter, sEighth]
           : useTriplet
           ? [sQuarter, sTripA, sTripB]
           : [sQuarter, s16a, sEighth, s16b];
 
-      bundles.push({ beatSlots });
+      const barEnergy = barIndex < barEnergyArr.length ? barEnergyArr[barIndex] : 0.5;
+      bundles.push({
+        barIndex,
+        beatInBar,
+        barEnergy,
+        sQuarter,
+        sEighth,
+        s16a,
+        s16b,
+        sTripA,
+        sTripB,
+        useTriplet,
+        allSlots,
+      });
 
       const secIdx = Math.floor(barIndex / 4);
       let sums = secPosSums.get(secIdx);
       let cnts = secPosCounts.get(secIdx);
-      let pitches = secPitches.get(secIdx);
       if (!sums) {
         sums = new Float32Array(16);
         cnts = new Uint16Array(16);
-        pitches = [];
         secPosSums.set(secIdx, sums);
         secPosCounts.set(secIdx, cnts);
-        secPitches.set(secIdx, pitches);
       }
-      for (const s of beatSlots) {
+      for (const s of allSlots) {
         if (!s) continue;
         const p = slotPosInBar(s);
-        sums[p] += s.salience;
+        sums[p] += s.prominence;
         cnts![p]++;
-        pitches!.push(s.melodyPitch);
+        allProms.push(s.prominence);
       }
     }
 
-    // Compute per-4-bar pitch bounds so vocal/lead phrases map smoothly across all 4 columns
-    const secPitchBounds = new Map<number, { min: number; max: number }>();
-    for (const [secIdx, arr] of secPitches.entries()) {
-      if (arr.length < 4) {
-        secPitchBounds.set(secIdx, { min: 0.25, max: 0.75 });
-      } else {
-        arr.sort((a, b) => a - b);
-        const lo = arr[Math.floor(arr.length * 0.12)];
-        const hi = Math.max(lo + 0.08, arr[Math.floor(arr.length * 0.88)]);
-        secPitchBounds.set(secIdx, { min: lo, max: hi });
-      }
-    }
+    allProms.sort((a, b) => a - b);
+    const p50Prom = allProms.length > 0 ? allProms[Math.floor(allProms.length * 0.5)] : 0.6;
+    const p75Prom = allProms.length > 0 ? allProms[Math.floor(allProms.length * 0.75)] : 0.9;
 
-    const chosen: GridSlot[] = [];
+    // Score every slot per bar and apply anti-orphan-16th + Top-K musical density cap per bar!
+    let grooveEntered = firstActiveBar === 0 && !songHasDrums;
     const minGapMs =
       diff === 'normal'
-        ? Math.max(225, beatMs * 0.43)
+        ? Math.max(230, beatMs * 0.44)
         : diff === 'hard'
-        ? Math.max(135, beatMs * 0.23)
-        : Math.max(88, beatMs * 0.21);
+        ? Math.max(165, beatMs * 0.36) // keeps Hard cleanly in 1/4 + 1/8 groove (no erratic 3/16 stumbles!)
+        : Math.max(92, beatMs * 0.21);
 
-    let lastTimeMs = 600;
-    let grooveEntered = firstActiveBar === 0 && !songHasDrums;
-
-    for (const bundle of bundles) {
-      for (const slot of bundle.beatSlots) {
+    for (const bun of bundles) {
+      for (const slot of bun.allSlots) {
         if (!slot) continue;
-        if (slot.timeMs - lastTimeMs < minGapMs) continue;
+        if (slot.timeMs > songDurMs - 4000 && slot.rmsRatio < 0.22 && slot.drumSalience < 0.7) continue;
 
-        // Inside firstActiveBar, wait for the actual beat/kick drop before emitting the first note
         if (!grooveEntered) {
           if (
             (!songHasKick || slot.role === 'kick' || kickFluxArr[slot.frameIdx] > p80BarKick * 0.28) &&
@@ -818,85 +900,83 @@ export function analyzeAudioAndGenerateCharts(
           }
         }
 
-        // Prevent reverb/fadeout notes in trailing outro seconds
-        if (slot.timeMs > songDurMs - 4000 && slot.rmsRatio < 0.22 && slot.drumSalience < 0.7) {
-          continue;
-        }
+        // Prevent orphaned 16th-notes without an anchoring quarter/8th neighbor (stops 381ms offbeat stumbles!)
+        if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth)) continue;
+        if (slot.subIndex === 3 && !bun.sEighth) continue;
 
         const secIdx = Math.floor(slot.barIndex / 4);
         const p = slotPosInBar(slot);
-        const pSum = secPosSums.get(secIdx)?.[p] ?? slot.salience;
+        const pSum = secPosSums.get(secIdx)?.[p] ?? slot.prominence;
         const pCnt = secPosCounts.get(secIdx)?.[p] ?? 1;
-        const sectionPosSal = pCnt > 0 ? pSum / pCnt : slot.salience;
-        // Repeating groove consensus keeps identical rhythmic positions steady across chorus bars
-        const rhythmicSalience = slot.salience * 0.72 + sectionPosSal * 0.32;
+        const secProm = pCnt > 0 ? pSum / pCnt : slot.prominence;
+        const blendedProm = slot.prominence * 0.7 + secProm * 0.3;
 
-        // Quiet breakdown / verse sections demand cleaner transients; dense choruses reward punch!
-        const isQuietSection = slot.barEnergy < 0.44;
-        const isChorusSection = slot.barEnergy >= 0.68;
-        const secBias = isQuietSection ? 0.22 : isChorusSection ? -0.06 : 0;
-
-        let accept = false;
+        let keep = false;
         if (slot.subIndex === 0) {
-          if (diff === 'normal') {
-            accept =
-              slot.beatInBar === 0 || slot.beatInBar === 2
-                ? slot.prominence >= 0.34 + secBias && (rhythmicSalience >= 0.7 + secBias || slot.drumSalience >= 0.85)
-                : slot.prominence >= 0.58 + secBias && (rhythmicSalience >= 0.94 + secBias || slot.drumSalience >= 0.98);
-          } else if (diff === 'hard') {
-            accept =
-              slot.prominence >= 0.28 + secBias * 0.8 &&
-              (rhythmicSalience >= 0.64 + secBias || slot.drumSalience >= 0.78 || slot.melSalience >= 0.9);
-          } else {
-            accept =
-              slot.prominence >= 0.24 + secBias * 0.6 &&
-              (rhythmicSalience >= 0.54 + secBias || slot.drumSalience >= 0.68 || slot.melSalience >= 0.78);
-          }
+          keep = blendedProm >= p50Prom * 0.45 || slot.drumSalience >= 0.85;
         } else if (slot.subIndex === 2) {
-          // 8th-note upbeat ("&"): only when an audible transient prominence exists!
           if (diff === 'normal') {
-            accept =
-              isChorusSection &&
-              slot.prominence >= 0.92 &&
-              rhythmicSalience >= 1.48 &&
-              (slot.beatInBar === 1 || slot.beatInBar === 3) &&
-              (slot.melSalience >= 1.4 || slot.drumSalience >= 1.4) &&
-              slot.rmsRatio >= 0.42;
+            keep = blendedProm >= Math.max(p75Prom * 1.15, 0.95) && slot.barEnergy >= p80BarEnergy * 0.78;
           } else if (diff === 'hard') {
-            accept =
-              slot.prominence >= 0.48 + secBias &&
-              (rhythmicSalience >= 0.88 + secBias || slot.melSalience >= 1.02 || slot.drumSalience >= 1.0);
+            keep = blendedProm >= Math.max(p50Prom * 0.92, 0.58) || slot.melSalience >= 1.15;
           } else {
-            accept =
-              slot.prominence >= 0.34 + secBias * 0.8 &&
-              (rhythmicSalience >= 0.66 + secBias || slot.melSalience >= 0.78 || slot.drumSalience >= 0.76);
+            keep = blendedProm >= Math.max(p50Prom * 0.72, 0.44) || slot.melSalience >= 0.95;
           }
         } else {
-          // 16th-note or Triplet subdivisions: strictly require sharp prominence on top of groove!
-          if (isQuietSection && diff === 'hard') {
-            accept = false;
-          } else if (diff === 'hard') {
-            accept =
-              slot.prominence >= 0.78 &&
-              rhythmicSalience >= 1.24 &&
-              (slot.drumSalience >= 1.22 || slot.melSalience >= 1.3) &&
-              slot.rmsRatio >= 0.4;
-          } else if (diff === 'merciless') {
-            accept =
-              slot.prominence >= (isQuietSection ? 0.86 : 0.56) &&
-              (rhythmicSalience >= 0.94 + secBias || slot.drumSalience >= 0.98 || slot.melSalience >= 1.04) &&
-              slot.rmsRatio >= 0.24;
-          }
+          // 1/16 or triplet burst (Merciless only!) — require crisp standout spike
+          keep = blendedProm >= Math.max(p50Prom * 1.18, 0.72) && slot.rmsRatio >= 0.3;
         }
 
-        if (accept) {
-          chosen.push(slot);
-          lastTimeMs = slot.timeMs;
+        if (keep) {
+          let list = barSlotList.get(slot.barIndex);
+          if (!list) {
+            list = [];
+            barSlotList.set(slot.barIndex, list);
+          }
+          list.push(slot);
         }
       }
     }
 
-    // ==================== COHESIVE MOTIF + CONTOUR 4-COLUMN CHOREOGRAPHER ====================
+    // Apply per-bar density budget so brickwalled mastered MP3s keep clear Verse -> Chorus contrast!
+    const chosen: GridSlot[] = [];
+    let lastTimeMs = 600;
+    const sortedBarNums = Array.from(barSlotList.keys()).sort((a, b) => a - b);
+    for (const barIdx of sortedBarNums) {
+      const list = barSlotList.get(barIdx)!;
+      const eNorm = (barEnergyArr[barIdx] ?? 0.5) / Math.max(0.25, p80BarEnergy);
+      const isQuiet = eNorm < 0.62;
+      const isPeak = eNorm >= 0.9;
+
+      // Max notes allowed in this 4-beat bar (scales smoothly with song intensity & beatMs!)
+      let budget = 4;
+      if (diff === 'normal') {
+        budget = isQuiet ? 3 : isPeak ? 5 : 4;
+      } else if (diff === 'hard') {
+        budget = isQuiet ? 4 : isPeak ? 7 : 5;
+      } else {
+        budget = isQuiet ? 6 : isPeak ? 12 : 8;
+      }
+
+      // Rank candidates by musical clarity (Quarter beat anchor + Prominence + Drum impact)
+      const ranked = [...list].sort((a, b) => {
+        const scA = a.prominence + (a.subIndex === 0 ? 0.35 : a.subIndex === 2 ? 0.1 : -0.15) + a.drumSalience * 0.25;
+        const scB = b.prominence + (b.subIndex === 0 ? 0.35 : b.subIndex === 2 ? 0.1 : -0.15) + b.drumSalience * 0.25;
+        return scB - scA;
+      });
+
+      const picked = ranked.slice(0, budget).sort((a, b) => a.timeMs - b.timeMs);
+      for (const s of picked) {
+        if (s.timeMs - lastTimeMs >= minGapMs) {
+          chosen.push(s);
+          lastTimeMs = s.timeMs;
+        }
+      }
+    }
+
+    // ==================== MUSICAL PHRASE-WAVE & POCKET 4K CHOREOGRAPHER ====================
+    // Uses coherent rhythmic waveforms, Kick/Snare anchor pockets, and 2-bar Motif Echoes
+    // instead of noisy mixed-FFT spectral centroid RNG!
     const notes: BeatNote[] = [];
     let idCounter = 1;
     let prevLane: 0 | 1 | 2 | 3 = 0;
@@ -905,15 +985,14 @@ export function analyzeAudioAndGenerateCharts(
     let sameLaneStreak = 0;
     let lastLeftLane: 0 | 1 = 0;
     let lastRightLane: 2 | 3 = 3;
-    let prevPitch = chosen.length > 0 ? chosen[0].melodyPitch : 0.5;
-    let prevRelPitch = 0.5;
-    let melDir: -1 | 1 = 1;
+    let wavePos = 0;
+    let waveDir: -1 | 1 = 1;
     const colCounts = [0, 0, 0, 0];
     let lastShiftMs = 6000;
     let lastTheurgyMs = 10000;
 
-    // Remember column choreography per bar & 16th-slot so repeating hooks lock into recognizable motifs!
-    const barPatterns = new Map<number, Map<number, { lane: 0 | 1 | 2 | 3; pitch: number }>>();
+    // Consistent motif patterns per bar position (reused cleanly across 2-bar & 4-bar hooks!)
+    const barPatterns = new Map<number, Map<number, 0 | 1 | 2 | 3>>();
 
     for (let idx = 0; idx < chosen.length; idx++) {
       const c = chosen[idx];
@@ -922,101 +1001,65 @@ export function analyzeAudioAndGenerateCharts(
       const dtPrev = c.timeMs - prevTime;
       const dtNext = nextTime - c.timeMs;
 
-      const secIdx = Math.floor(c.barIndex / 4);
-      const pBounds = secPitchBounds.get(secIdx) || { min: 0.25, max: 0.75 };
-      const relPitch = Math.min(1, Math.max(0, (c.melodyPitch - pBounds.min) / (pBounds.max - pBounds.min)));
-      const dPitch = c.melodyPitch - prevPitch;
-      const dRelPitch = relPitch - prevRelPitch;
-      prevPitch = c.melodyPitch;
-      prevRelPitch = relPitch;
-
       const posInBar = slotPosInBar(c);
-      const grooveAnchor: 0 | 1 = (Math.floor(c.barIndex / 2) % 2) as 0 | 1;
-      const canDoubleTapSameLane = dtPrev >= 225 && sameLaneStreak < 2;
+      const secStyle = Math.floor(c.barIndex / 4) % 3; // 0 = Wave Flow, 1 = L-R Pocket, 2 = Staircase Call-Response
+      const barFlip: 0 | 1 = (Math.floor(c.barIndex / 2) % 2) as 0 | 1;
+      const isTurnaround = c.barIndex % 4 === 3;
+      const canDoubleTap = dtPrev >= 235 && sameLaneStreak < 2;
 
       let lane: 0 | 1 | 2 | 3;
 
-      // 1. Phrase Echo check: Bar 3 echoes Bar 1; Bar 4 mirrors 3-lane (call-and-response across Left<->Right!)
-      const echo2 = barPatterns.get(c.barIndex - 2)?.get(posInBar);
-      const echo4 = barPatterns.get(c.barIndex - 4)?.get(posInBar);
-      const echo = echo2 || echo4;
-      const echoMatchesMusic =
-        echo &&
-        Math.abs(c.melodyPitch - echo.pitch) < 0.095 &&
-        dtPrev >= 195 &&
-        !(echo.lane === prevLane && !canDoubleTapSameLane);
-
-      if (dtPrev < 188) {
-        // 2. Rapid 16th-note runs / fills -> full 4-lane staircase sweep or clean alternating trill
-        if (Math.abs(dPitch) > 0.038) {
-          melDir = dPitch > 0 ? 1 : -1;
-          let cand = prevLane + melDir;
-          if (cand < 0) cand = 1;
-          if (cand > 3) cand = 2;
-          lane = cand as 0 | 1 | 2 | 3;
-        } else {
-          lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
+      // 1. Motif Echo: repeat recognizable phrase geometry from 2 or 4 bars back (mirror on Bar 4 turnaround!)
+      const echo = barPatterns.get(c.barIndex - 2)?.get(posInBar) ?? barPatterns.get(c.barIndex - 4)?.get(posInBar);
+      if (echo !== undefined && dtPrev >= 195 && !isTurnaround) {
+        lane = barFlip === 1 ? ((3 - echo) as 0 | 1 | 2 | 3) : echo;
+      } else if (echo !== undefined && isTurnaround && dtPrev >= 195) {
+        lane = (3 - echo) as 0 | 1 | 2 | 3;
+      } else if (dtPrev < 185) {
+        // 2. Rapid burst / 16th-note stream: smooth continuous staircase wave (0->1->2->3->2->1->0)
+        wavePos = prevLane + waveDir;
+        if (wavePos > 3) {
+          waveDir = -1;
+          wavePos = 2;
+        } else if (wavePos < 0) {
+          waveDir = 1;
+          wavePos = 1;
         }
-      } else if (echoMatchesMusic) {
-        // Every odd 2-bar answer phrase mirrors Left<->Right cleanly so all 4 columns stay dynamic!
-        const shouldMirror = Math.floor(c.barIndex / 2) % 2 === 1;
-        const candEcho = (shouldMirror ? 3 - echo!.lane : echo!.lane) as 0 | 1 | 2 | 3;
-        lane =
-          candEcho === prevLane && !canDoubleTapSameLane
-            ? prevHand === 0
-              ? (lastRightLane === 3 ? 2 : 3)
-              : lastLeftLane === 0
-              ? 1
-              : 0
-            : candEcho;
-      } else if (
-        dtPrev >= 225 &&
-        dtPrev <= 430 &&
-        sameLaneStreak < 2 &&
-        Math.abs(dPitch) < 0.04 &&
-        c.role === prevRole &&
-        !c.isDownbeat
-      ) {
-        // 3. Repeated syllable / double snare / double kick at comfortable speed -> intentional 2-hit tap!
-        lane = prevLane;
+        lane = wavePos as 0 | 1 | 2 | 3;
       } else if (c.isDownbeat) {
-        // 4. Bar Downbeat outer anchor
-        lane = grooveAnchor === 0 ? 0 : 3;
-      } else if (c.role === 'kick') {
-        // Heavy kick alternates outer anchors (0 / 3)
-        lane = c.beatInBar === 2 ? (grooveAnchor === 0 ? 3 : 0) : prevLane === 0 ? 3 : 0;
-      } else if (c.role === 'snare') {
-        // Snare pocket contrasts previous hand naturally (inner or opposite outer)
-        lane =
-          prevHand === 0
-            ? c.beatInBar === 3 && grooveAnchor === 1
-              ? 3
-              : 2
-            : c.beatInBar === 3 && grooveAnchor === 0
-            ? 0
-            : 1;
-      } else {
-        // 5. Melodic vocal / synth lead: quantized relative register across all 4 columns (<=2 jump)
-        const targetLane = Math.min(3, Math.max(0, Math.floor(relPitch * 3.99))) as 0 | 1 | 2 | 3;
-        const dist = Math.abs(targetLane - prevLane);
-        if (dist <= 2 && targetLane !== prevLane) {
-          lane = targetLane;
-        } else if (dist === 3) {
-          lane = Math.abs(dRelPitch) > 0.35 ? targetLane : ((targetLane > prevLane ? 2 : 1) as 0 | 1 | 2 | 3);
+        // 3. Strong Bar Downbeat anchor resets cleanly Left / Right
+        lane = barFlip === 0 ? 0 : 3;
+        waveDir = lane === 0 ? 1 : -1;
+      } else if (secStyle === 0 || c.subIndex !== 0) {
+        // 4. Musical Wave / Stepwise Contour across beats & 8th-notes (never teleports blindly!)
+        if (c.role === prevRole && dtPrev >= 245 && dtPrev <= 420 && sameLaneStreak < 2 && c.subIndex === 0) {
+          lane = prevLane; // natural repeated quarter beat (boom-boom or clap-clap!)
         } else {
-          // Same register: alternate cleanly instead of getting stuck in center
-          lane = canDoubleTapSameLane
-            ? prevLane
-            : prevHand === 0
-            ? (lastRightLane === 3 ? 2 : 3)
-            : lastLeftLane === 0
-            ? 1
-            : 0;
+          let nextPos = prevLane + waveDir;
+          if (nextPos > 3) {
+            waveDir = -1;
+            nextPos = 2;
+          } else if (nextPos < 0) {
+            waveDir = 1;
+            nextPos = 1;
+          }
+          lane = nextPos as 0 | 1 | 2 | 3;
         }
+      } else if (c.role === 'kick') {
+        // 5. L-R Groove Pocket: kicks anchor outer columns (0 / 3)
+        lane = c.beatInBar === 2 ? (barFlip === 0 ? 3 : 0) : barFlip === 0 ? 0 : 3;
+        waveDir = lane === 0 ? 1 : -1;
+      } else if (c.role === 'snare') {
+        // Snare sits crisply on inner opposite hand (2 opposite 0/1; 1 opposite 2/3)
+        lane = prevLane < 2 ? 2 : 1;
+      } else {
+        // Alternating readable cross-hand groove (0->2->1->3)
+        const crossMap: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 2, 2: 1, 1: 3, 3: 0 };
+        lane = crossMap[prevLane];
       }
 
-      // Only guard fast jacks (< 215ms) or 3+ consecutive same-lane hits (preserving intentional 2-hit repeats!)
-      if (lane === prevLane && (dtPrev < 215 || sameLaneStreak >= 2)) {
+      // Guard fast/triple jacks cleanly without destroying intentional 2-beat repeats
+      if (lane === prevLane && (!canDoubleTap || dtPrev < 215 || sameLaneStreak >= 2)) {
         lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
       }
 
@@ -1034,7 +1077,7 @@ export function analyzeAudioAndGenerateCharts(
         bMap = new Map();
         barPatterns.set(c.barIndex, bMap);
       }
-      bMap.set(posInBar, { lane, pitch: c.melodyPitch });
+      bMap.set(posInBar, lane);
 
       // Special THEURGY energy charge note on strong chorus downbeats
       if (c.isDownbeat && c.salience >= 1.35 && c.timeMs - lastTheurgyMs >= 30000 && dtNext >= 220) {
