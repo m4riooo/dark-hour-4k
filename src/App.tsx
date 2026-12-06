@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Upload,
+  Download,
   Sliders,
   Edit3,
   Smartphone,
@@ -10,6 +11,7 @@ import {
   VolumeX,
   RotateCw,
   RefreshCw,
+  Package,
   X,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import {
 import { getBuiltinSongs } from './audio/synthGenerator';
 import {
   deleteCustomSongFromDb,
+  getCustomSongById,
   loadAllCustomSongsFull,
   saveCustomSongToDb,
   updateCustomSongTrack,
@@ -36,6 +39,7 @@ import { ResultScreen } from './components/ResultScreen';
 import { BeatmapEditor } from './components/BeatmapEditor';
 import { CalibrationModal } from './components/CalibrationModal';
 import { DEFAULT_KEYBINDS, formatKeyLabel } from './utils/keybinds';
+import { isDh4kBuffer, packSongPackage, unpackSongPackage } from './utils/dh4kPackage';
 
 type ScreenState = 'hub' | 'play' | 'result' | 'editor';
 
@@ -111,6 +115,7 @@ export const App: React.FC = () => {
   const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
 
   const mp3InputRef = useRef<HTMLInputElement | null>(null);
+  const dh4kInputRef = useRef<HTMLInputElement | null>(null);
 
   // Wake audio hardware on first interaction so previews start instantly
   useEffect(() => {
@@ -233,6 +238,109 @@ export const App: React.FC = () => {
     }
   };
 
+  const importDh4kArrayBuffer = async (arrayBuf: ArrayBuffer, fileName: string) => {
+    setImportingStatus(`Importando pacote "${fileName}"...`);
+    const { track, audioData } = unpackSongPackage(arrayBuf);
+
+    if (track.isCustom) {
+      if (!audioData || audioData.byteLength === 0) {
+        throw new Error('Pacote sem arquivo de áudio.');
+      }
+      audioEngine.registerCustomBlob(track.id, audioData);
+      const decoded = await audioEngine.decodeAudioArrayBuffer(audioData);
+      audioEngine.cacheBuffer(track.id, decoded);
+      await saveCustomSongToDb(track, audioData);
+
+      setSongs((prev) => {
+        const exists = prev.some((s) => s.id === track.id);
+        return exists ? prev.map((s) => (s.id === track.id ? track : s)) : [...prev, track];
+      });
+      setSelectedSongId(track.id);
+    } else {
+      setSongs((prev) =>
+        prev.map((s) => (s.id === track.id ? { ...s, charts: track.charts } : s))
+      );
+      try {
+        const current = JSON.parse(localStorage.getItem(BUILTIN_OVERRIDES_KEY) || '{}');
+        current[track.id] = track.charts;
+        localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(current));
+      } catch {
+        // ignore
+      }
+      setSelectedSongId(track.id);
+    }
+
+    audioEngine.playUiConfirm();
+    setImportingStatus(`Pacote "${track.title}" importado com sucesso!`);
+    setTimeout(() => setImportingStatus(null), 2600);
+  };
+
+  const handleImportPackageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+
+    audioEngine.unlockOnUserGesture();
+    audioEngine.stopSong();
+    setPreviewPlayingId(null);
+
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      await importDh4kArrayBuffer(arrayBuf, file.name);
+    } catch (err) {
+      console.error(err);
+      setImportingStatus('Arquivo inválido. Selecione um pacote .dh4k exportado do jogo.');
+      setTimeout(() => setImportingStatus(null), 3500);
+    }
+  };
+
+  const handleExportSongPackage = async (song: SongTrack) => {
+    setImportingStatus(`Empacotando "${song.title}" (.dh4k)...`);
+    try {
+      let audioData: ArrayBuffer | null = null;
+      if (song.isCustom) {
+        const stored = await getCustomSongById(song.id);
+        if (!stored) throw new Error('Áudio não encontrado.');
+        audioData = stored.audioData;
+      }
+
+      const blob = packSongPackage(song, audioData);
+      const safeName =
+        song.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'musica';
+      const fileName = `${safeName}.dh4k`;
+
+      const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (isIos && typeof navigator.share === 'function') {
+        const fileObj = new File([blob], fileName, { type: 'application/octet-stream' });
+        if (navigator.canShare?.({ files: [fileObj] })) {
+          await navigator.share({
+            files: [fileObj],
+            title: `${song.title} (.dh4k)`,
+          });
+          setImportingStatus(null);
+          return;
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      audioEngine.playUiConfirm();
+      setImportingStatus(`Pacote "${fileName}" baixado! Envie para seu iPhone ou PC.`);
+      setTimeout(() => setImportingStatus(null), 3200);
+    } catch (err) {
+      console.error(err);
+      setImportingStatus('Não foi possível exportar o pacote .dh4k.');
+      setTimeout(() => setImportingStatus(null), 3000);
+    }
+  };
+
   const handleImportAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -245,6 +353,11 @@ export const App: React.FC = () => {
 
     try {
       const arrayBuf = await file.arrayBuffer();
+      if (isDh4kBuffer(arrayBuf) || file.name.toLowerCase().endsWith('.dh4k')) {
+        await importDh4kArrayBuffer(arrayBuf, file.name);
+        return;
+      }
+
       const id = `custom-${Date.now()}`;
       audioEngine.registerCustomBlob(id, arrayBuf);
 
@@ -380,6 +493,20 @@ export const App: React.FC = () => {
                 accept="audio/*,.mp3,.wav,.m4a,.ogg"
                 style={{ display: 'none' }}
                 onChange={handleImportAudioFile}
+              />
+
+              <button
+                className="p3r-btn small"
+                title="Importar pacote .dh4k (música + beatmaps prontos)"
+                onClick={() => dh4kInputRef.current?.click()}
+              >
+                <Package size={15} /> .DH4K
+              </button>
+              <input
+                ref={dh4kInputRef}
+                type="file"
+                style={{ display: 'none' }}
+                onChange={handleImportPackageFile}
               />
 
               <button
@@ -523,15 +650,25 @@ export const App: React.FC = () => {
                   <p className="controls-hint">
                     PC: {settings.keybinds.map(formatKeyLabel).join(' · ')} &nbsp;|&nbsp; iPhone: pads 1 · 2 · 3 · 4
                     <br />
-                    <button
-                      type="button"
-                      className={`hp-mode-chip ${settings.noFail ? 'nofail' : 'real'}`}
-                      onClick={() =>
-                        setSettings((prev) => ({ ...prev, noFail: !prev.noFail }))
-                      }
-                    >
-                      {settings.noFail ? 'MODO: SEM FALHA (TREINO)' : 'MODO: HP REAL (GAME OVER)'}
-                    </button>
+                    <span className="chip-row">
+                      <button
+                        type="button"
+                        className={`hp-mode-chip ${settings.noFail ? 'nofail' : 'real'}`}
+                        onClick={() =>
+                          setSettings((prev) => ({ ...prev, noFail: !prev.noFail }))
+                        }
+                      >
+                        {settings.noFail ? 'MODO: SEM FALHA (TREINO)' : 'MODO: HP REAL (GAME OVER)'}
+                      </button>
+                      <button
+                        type="button"
+                        className="hp-mode-chip"
+                        title="Exportar música + beatmaps em 1 arquivo .dh4k para transferir para o iPhone ou PC"
+                        onClick={() => handleExportSongPackage(selectedSong)}
+                      >
+                        <Download size={12} /> EXPORTAR .DH4K
+                      </button>
+                    </span>
                   </p>
                   <button className="raid-launch-btn" onClick={handleStartBattle}>
                     <Play size={22} fill="currentColor" />

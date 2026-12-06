@@ -1365,3 +1365,16 @@ body,
   gap: 6px;
   margin-top: 6px;
 }
+
+.chip-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.hp-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
