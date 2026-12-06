@@ -945,44 +945,50 @@ body,
   color: var(--card-col);
 }
 
-/* Beatmap Editor Screen */
+/* Beatmap Visual Waveform Editor Screen */
 .editor-screen {
   width: 100%;
   height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding: 12px calc(18px + var(--safe-r)) calc(12px + var(--safe-b)) calc(18px + var(--safe-l));
-  gap: 10px;
+  padding: 8px calc(14px + var(--safe-r)) calc(8px + var(--safe-b)) calc(14px + var(--safe-l));
+  gap: 6px;
 }
 
 .editor-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .editor-title-box h2 {
-  font-size: 1.1rem;
+  font-size: 1rem;
+  line-height: 1.1;
 }
 
 .editor-diff-tabs,
-.brush-selector {
+.daw-group {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.76rem;
-  font-weight: 700;
+  gap: 4px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: #94a3b8;
 }
 
 .diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: rgba(15, 23, 42, 0.85);
   border: 1px solid rgba(0, 229, 255, 0.35);
   color: #cbd5e1;
-  padding: 5px 10px;
+  padding: 4px 8px;
   font-family: inherit;
   font-weight: 800;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   cursor: pointer;
 }
 
@@ -991,104 +997,110 @@ body,
   color: #020617;
 }
 
-.editor-body {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 1.25fr 0.75fr;
-  gap: 14px;
-}
-
-.editor-controls-col {
+.daw-toolbar {
   display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 8px;
-  background: rgba(3, 12, 34, 0.75);
-  border: 1px solid rgba(0, 229, 255, 0.25);
-  padding: 12px;
-}
-
-.editor-status {
-  font-size: 0.8rem;
-  color: var(--p3-moon);
-  font-weight: 700;
-}
-
-.editor-toolbar,
-.editor-io-row {
-  display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  background: rgba(3, 12, 34, 0.82);
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  padding: 6px 10px;
+  flex-shrink: 0;
 }
 
-.live-tap-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
+.daw-canvas-wrap {
+  position: relative;
   flex: 1;
-  min-height: 68px;
+  min-height: 120px;
+  border: 1.5px solid rgba(0, 229, 255, 0.4);
+  background: #030a1e;
+  overflow: hidden;
 }
 
-.live-pad-btn {
-  background: linear-gradient(180deg, rgba(0, 229, 255, 0.18), rgba(37, 99, 235, 0.28));
-  border: 2px solid var(--p3-cyan);
-  color: #ffffff;
-  font-family: inherit;
-  font-weight: 900;
-  font-size: 0.8rem;
+.daw-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.daw-loading-badge {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(2, 6, 23, 0.88);
+  border: 1px solid var(--p3-cyan);
+  padding: 6px 14px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--p3-cyan);
+}
+
+.daw-scrubber-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.daw-scrubber {
+  flex: 1;
+  accent-color: var(--p3-pink);
   cursor: pointer;
 }
 
-.live-pad-btn:active {
-  background: var(--p3-cyan);
-  color: #020617;
-}
-
-.editor-timeline-col {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: rgba(3, 12, 34, 0.75);
-  border: 1px solid rgba(0, 229, 255, 0.25);
-  padding: 10px;
-}
-
-.timeline-head {
+.scrubber-time {
   font-size: 0.74rem;
   font-weight: 800;
-  color: var(--p3-cyan);
-  margin-bottom: 6px;
+  color: #bae6fd;
+  min-width: 42px;
+  text-align: center;
 }
 
-.timeline-list {
-  flex: 1;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.timeline-item {
+.daw-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: rgba(15, 23, 42, 0.85);
-  padding: 5px 8px;
-  font-size: 0.74rem;
-  border-left: 3px solid var(--p3-cyan);
+  gap: 10px;
+  flex-shrink: 0;
 }
 
-.timeline-item.type-shift { border-color: var(--p3-moon); }
-.timeline-item.type-theurgy { border-color: var(--p3-gold); }
+.daw-live-pads {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
 
-.t-del {
-  background: transparent;
-  border: none;
-  color: #fb7185;
-  font-size: 1rem;
+.live-pad-compact {
+  background: rgba(9, 25, 62, 0.82);
+  border: 1.5px solid var(--p3-cyan);
+  padding: 7px 4px;
+  font-family: inherit;
   font-weight: 900;
+  font-size: 0.75rem;
   cursor: pointer;
+}
+
+.live-pad-compact:active {
+  background: var(--p3-cyan);
+  color: #020617 !important;
+}
+
+.daw-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.daw-status-bar {
+  font-size: 0.72rem;
+  color: var(--p3-moon);
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
 /* Compact Height Tuning for iPhone 13 Landscape (844 x 390) */
@@ -1130,13 +1142,31 @@ body,
   .score-big {
     font-size: 1.45rem;
   }
+  .editor-screen {
+    padding-top: 4px;
+    padding-bottom: 4px;
+    gap: 4px;
+  }
+  .editor-title-box h2 {
+    font-size: 0.85rem;
+  }
+  .editor-title-box .p3r-tag,
+  .daw-status-bar {
+    display: none;
+  }
+  .daw-toolbar {
+    padding: 4px 6px;
+    gap: 5px;
+  }
+  .live-pad-compact {
+    padding: 5px 3px;
+  }
 }
 
 @media (max-width: 760px) {
   .hub-main,
   .result-screen,
-  .calib-grid,
-  .editor-body {
+  .calib-grid {
     grid-template-columns: 1fr;
     overflow-y: auto;
   }

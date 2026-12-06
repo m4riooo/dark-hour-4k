@@ -30,8 +30,10 @@ class P3RAudioEngine {
   private htmlPreviewEl: HTMLAudioElement | null = null;
   private previewStopTimer: number | null = null;
 
-  private startTimeCtx = 0;
+  private anchorCtxSec = 0;
+  private anchorSongSec = 0;
   private pauseOffsetSec = 0;
+  private playbackRate = 1.0;
   private playing = false;
   private musicVolume = 0.5;
   private sfxVolume = 0.6;
@@ -260,7 +262,12 @@ class P3RAudioEngine {
     this.playSong(song, startSec, onEnded).catch(() => onEnded?.());
   }
 
-  public async playSong(song: SongTrack, fromSec = 0, onEnded?: () => void): Promise<void> {
+  public async playSong(
+    song: SongTrack,
+    fromSec = 0,
+    onEnded?: () => void,
+    rate = 1.0
+  ): Promise<void> {
     this.stopSong();
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
@@ -270,16 +277,18 @@ class P3RAudioEngine {
     const buffer = await this.prepareSongBuffer(song);
     this.currentBuffer = buffer;
     this.onEndedCallback = onEnded || null;
+    this.playbackRate = rate;
 
-    this.startBufferAt(fromSec, false);
+    this.startBufferAt(fromSec, false, rate);
   }
 
-  private startBufferAt(offsetSec: number, fadeIn = false): void {
+  private startBufferAt(offsetSec: number, fadeIn = false, rate = 1.0): void {
     if (!this.ctx || !this.currentBuffer || !this.musicGain) return;
     this.stopSourceNodeOnly();
 
     const src = this.ctx.createBufferSource();
     src.buffer = this.currentBuffer;
+    src.playbackRate.value = rate;
 
     if (fadeIn) {
       const fade = this.ctx.createGain();
@@ -292,8 +301,10 @@ class P3RAudioEngine {
     }
 
     const safeOffset = Math.max(0, Math.min(offsetSec, this.currentBuffer.duration - 0.05));
-    this.startTimeCtx = this.ctx.currentTime - safeOffset;
+    this.anchorCtxSec = this.ctx.currentTime;
+    this.anchorSongSec = safeOffset;
     this.pauseOffsetSec = safeOffset;
+    this.playbackRate = rate;
     this.playing = true;
     this.currentSource = src;
 
@@ -308,6 +319,30 @@ class P3RAudioEngine {
     };
 
     src.start(0, safeOffset);
+  }
+
+  public setPlaybackRate(rate: number): void {
+    const safeRate = Math.max(0.5, Math.min(1.5, rate));
+    if (this.playing && this.ctx) {
+      const curSec = this.getCurrentTimeSec();
+      this.playbackRate = safeRate;
+      this.startBufferAt(curSec, false, safeRate);
+    } else {
+      this.playbackRate = safeRate;
+    }
+  }
+
+  public seekToSec(sec: number): void {
+    if (!this.currentBuffer) {
+      this.pauseOffsetSec = Math.max(0, sec);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(sec, this.currentBuffer.duration - 0.06));
+    if (this.playing) {
+      this.startBufferAt(clamped, false, this.playbackRate);
+    } else {
+      this.pauseOffsetSec = clamped;
+    }
   }
 
   private stopSourceNodeOnly(): void {
@@ -333,7 +368,8 @@ class P3RAudioEngine {
 
   public pauseSong(): void {
     if (!this.playing || !this.ctx) return;
-    this.pauseOffsetSec = this.ctx.currentTime - this.startTimeCtx;
+    this.pauseOffsetSec =
+      this.anchorSongSec + (this.ctx.currentTime - this.anchorCtxSec) * this.playbackRate;
     this.playing = false;
     this.stopSourceNodeOnly();
   }
@@ -341,12 +377,13 @@ class P3RAudioEngine {
   public resumeSong(): void {
     if (this.playing || !this.currentBuffer) return;
     this.ensureContext();
-    this.startBufferAt(this.pauseOffsetSec, false);
+    this.startBufferAt(this.pauseOffsetSec, false, this.playbackRate);
   }
 
   public stopSong(): void {
     this.playing = false;
     this.pauseOffsetSec = 0;
+    this.playbackRate = 1.0;
     this.onEndedCallback = null;
     this.stopSourceNodeOnly();
   }
@@ -357,7 +394,6 @@ class P3RAudioEngine {
 
   /**
    * Returns speaker-compensated song playback position in seconds!
-   * Subtracts WebAudio hardware baseLatency + outputLatency so visual notes match what leaves your speakers!
    */
   public getCurrentTimeSec(): number {
     if (!this.ctx) return 0;
@@ -365,7 +401,10 @@ class P3RAudioEngine {
     const hwLat =
       (this.ctx.baseLatency || 0) +
       ((this.ctx as AudioContext & { outputLatency?: number }).outputLatency || 0);
-    return Math.max(0, this.ctx.currentTime - this.startTimeCtx - hwLat);
+    return Math.max(
+      0,
+      this.anchorSongSec + (this.ctx.currentTime - this.anchorCtxSec - hwLat) * this.playbackRate
+    );
   }
 
   public getCurrentTimeMs(): number {
