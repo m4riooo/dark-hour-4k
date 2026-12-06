@@ -107,8 +107,15 @@ function formatClockSec(sec: number): string {
 }
 
 function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
+  const lastNoteEndMs = notes.reduce(
+    (mx, n) => Math.max(mx, n.timeMs + (n.durationMs || 0)),
+    0
+  );
   return {
     notes,
+    lastNoteEndMs,
+    songPlaybackStarted: false,
+    postChartSilenceSec: 0,
     firstActiveIdx: 0,
     smoothTimeMs: 0,
     clockInitialized: false,
@@ -521,6 +528,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     if (st.finished || st.finaleActive || loadingAudioRef.current) return;
     if (!st.paused) {
       st.paused = true;
+      st.songPlaybackStarted = false;
       if (audioEngine.isPlaying()) {
         audioEngine.pauseSong();
       }
@@ -782,10 +790,17 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       }
 
       // Phase-Locked Smooth Visual Clock: eliminates WebAudio discrete quantum judder!
+      const audioPlaying = audioEngine.isPlaying();
+      if (audioPlaying && !st.paused && st.countdownTimer <= 0) {
+        st.songPlaybackStarted = true;
+      }
+
       const rawAudioMs = audioEngine.getCurrentTimeMs() - cfg.audioOffsetMs;
       if (st.countdownTimer > 0) {
         // Keep countdown smoothTimeMs untouched (scrolling -1800->0 on start, or frozen on resume)
-      } else if (st.paused || isLoading || !audioEngine.isPlaying()) {
+      } else if (st.songPlaybackStarted && !audioPlaying && !st.paused && !isLoading) {
+        // Audio ended natively (even if onended event lagged or hwLat shifted): do not rewind smoothTimeMs!
+      } else if (st.paused || isLoading || !audioPlaying) {
         st.smoothTimeMs = rawAudioMs;
         st.clockInitialized = true;
       } else if (!st.clockInitialized) {
@@ -864,10 +879,24 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         }
 
         if (
-          durationSec > 1 &&
-          nowMs >= durationSec * 1000 + 250 &&
-          !audioEngine.isPlaying()
+          st.firstActiveIdx >= st.notes.length &&
+          st.notes.length > 0 &&
+          nowMs > st.lastNoteEndMs + 1600
         ) {
+          const spec = audioEngine.getFrequencySpectrum();
+          let maxBin = 0;
+          for (let k = 0; k < spec.length; k++) {
+            if (spec[k] > maxBin) maxBin = spec[k];
+          }
+          st.postChartSilenceSec = maxBin < 10 ? st.postChartSilenceSec + dt : 0;
+        } else {
+          st.postChartSilenceSec = 0;
+        }
+
+        const audioEndedNow = st.songPlaybackStarted && !audioPlaying;
+        const timeExceeded = durationSec > 1 && nowMs + cfg.audioOffsetMs >= durationSec * 1000 + 180;
+        const deadAirAfterChart = st.postChartSilenceSec >= 1.4;
+        if (audioEndedNow || timeExceeded || deadAirAfterChart) {
           finishSong();
         }
       }

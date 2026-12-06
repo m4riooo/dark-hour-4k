@@ -368,8 +368,7 @@ class P3RAudioEngine {
 
   public pauseSong(): void {
     if (!this.playing || !this.ctx) return;
-    this.pauseOffsetSec =
-      this.anchorSongSec + (this.ctx.currentTime - this.anchorCtxSec) * this.playbackRate;
+    this.pauseOffsetSec = this.getCurrentTimeSec();
     this.playing = false;
     this.stopSourceNodeOnly();
   }

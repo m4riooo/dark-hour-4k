@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 6;
+export const CURRENT_CHART_VERSION = 7;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -106,13 +106,13 @@ interface GridSlot {
 }
 
 /**
- * Auto-Beatmap v6 ("Musical Phrasing + Real Transient Prominence"):
+ * Auto-Beatmap v7 ("Intro/Outro Groove Gate + Zero-Drift Tempo + Structured 4K"):
  * 1. Uses 512-pt SuperFlux across 24 perceptual bands to separate Kick, Snare, and Vocal/Lead transients.
- * 2. Estimates sub-millisecond BPM (0.05 BPM resolution) across 82–176 BPM with Kick/Snare octave disambiguation.
- * 3. Locks a global Beat-Phase Grid, measuring 4-beat bar energy so quiet intros/verses breathe and choruses surge.
- * 4. Requires genuine transient peak prominence above the local valley floor (eliminating fake metronome notes on held pads/rests).
+ * 2. Unbiased continuous tempo detection (0.02 BPM refinement over up to 240s) eliminates late-song drift.
+ * 3. Detects real intro beat/hook start & outro fadeout cutoff (skipping drumless SFX/ambient intros like Move Your Feet).
+ * 4. Locks notes crisply to the beat grid (82% grid + 18% peak) with prominence gating above local valley floor.
  * 5. Choreographs 4 columns with consistent musical grammar: outer Kick anchors (0/3), inner Snare pockets (1/2),
- *    and smooth pitch-contour melodic staircases instead of arbitrary column balancing.
+ *    melodic staircases, and readable 16th-note rolls/trills.
  */
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
@@ -319,9 +319,10 @@ export function analyzeAudioAndGenerateCharts(
       cH += v * oSignal[i + lHalf];
     }
 
+    const combNorm = Math.max(1, end - acStart);
     // Penalize off-1.5x polyrhythms gently via perceptual tempo preference centered around 120 BPM
     const prior = Math.exp(-0.5 * Math.pow((bpmCand - 122) / 44, 2));
-    return (c1 * 1.15 + c2 * 0.85 + c4 * 0.65 + cH * 0.35) * (0.76 + 0.24 * prior);
+    return ((c1 * 1.15 + c2 * 0.85 + c4 * 0.65 + cH * 0.35) / combNorm) * (0.76 + 0.24 * prior);
   };
 
   let coarseBestBpm = 124;
@@ -353,16 +354,14 @@ export function analyzeAudioAndGenerateCharts(
     }
   }
 
-  // Fine 0.05 BPM search using EXACT continuous-time Beat Grid Phase Alignment (no integer-lag rounding!)
-  // Over a 30-180s song, even 0.2 BPM error drifts by >100ms; scoring the real grid directly locks to 0.05 BPM!
+  // Fine 0.05 BPM search + 0.02 BPM micro-pass using UNBIASED mean beat alignment (prevents +0.4 BPM drift!)
   let exactBpm = winnerCoarse;
   let bestPhaseMs = 0;
   let fineBestScore = -1;
-  const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 140000);
+  const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 160000);
 
   for (let b = Math.max(80, winnerCoarse - 1.2); b <= Math.min(180, winnerCoarse + 1.2); b += 0.05) {
     const bMs = 60000 / b;
-    // Test 24 phases across [0, bMs) to find best global alignment for candidate BPM `b`
     for (let p = 0; p < 24; p++) {
       const phi = (p / 24) * bMs;
       let sc = 0;
@@ -376,9 +375,38 @@ export function analyzeAudioAndGenerateCharts(
           count++;
         }
       }
-      const avgSc = count > 0 ? sc / Math.sqrt(count) : 0;
+      const avgSc = count > 8 ? sc / count : 0;
       if (avgSc > fineBestScore) {
         fineBestScore = avgSc;
+        exactBpm = b;
+        bestPhaseMs = phi;
+      }
+    }
+  }
+
+  // Stage-2 micro refinement at 0.02 BPM across up to 240s (eliminates late-song sync drift on 3-4 min tracks!)
+  const fullTrackMs = Math.min(buffer.duration * 1000 - 600, 240000);
+  const stage1Bpm = exactBpm;
+  const stage1Phase = bestPhaseMs;
+  let stage2Best = -1;
+  for (let b = Math.max(80, stage1Bpm - 0.14); b <= Math.min(180, stage1Bpm + 0.14); b += 0.02) {
+    const bMs = 60000 / b;
+    for (let dp = -2; dp <= 2; dp++) {
+      const phi = Math.max(0, stage1Phase + dp * (bMs / 48));
+      let sc = 0;
+      let count = 0;
+      for (let t = phi; t < fullTrackMs; t += bMs) {
+        const f = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
+        if (f >= 2 && f < numFrames - 2) {
+          const dPeak = Math.max(drumEnv[f - 1], drumEnv[f], drumEnv[f + 1]);
+          const fPeak = Math.max(flux[f - 1], flux[f], flux[f + 1]);
+          sc += dPeak * 1.45 + fPeak * 0.4;
+          count++;
+        }
+      }
+      const avgSc = count > 8 ? sc / count : 0;
+      if (avgSc > stage2Best) {
+        stage2Best = avgSc;
         exactBpm = b;
         bestPhaseMs = phi;
       }
@@ -426,7 +454,7 @@ export function analyzeAudioAndGenerateCharts(
     }
     const alignedMs =
       bestD > p90Flux * 0.35
-        ? ((bestF / frameRate) * 1000 + windowCenterOffsetMs) * 0.45 + t * 0.55
+        ? ((bestF / frameRate) * 1000 + windowCenterOffsetMs) * 0.2 + t * 0.8
         : t;
     beatGridMs.push(alignedMs);
   }
@@ -445,30 +473,95 @@ export function analyzeAudioAndGenerateCharts(
     if (downbeatPhaseScores[p] > downbeatPhaseScores[barPhase]) barPhase = p;
   }
 
-  // Measure 4-beat bar energy curve (distinguishes quiet intros/bridges/verses from full choruses!)
-  const numBars = Math.max(1, Math.ceil((beatGridMs.length + 4) / 4));
+  // Measure 4-beat bar energy, drum & low-kick curve (distinguishes bird-chirp/SFX intros & fadeouts cleanly!)
+  const numBars = Math.max(2, Math.ceil((beatGridMs.length + 4) / 4) + 2);
   const barEnergyArr = new Float32Array(numBars);
+  const barDrumArr = new Float32Array(numBars);
+  const barKickArr = new Float32Array(numBars);
   const barCounts = new Uint16Array(numBars);
   for (let b = 0; b < beatGridMs.length; b++) {
-    const barIdx = Math.floor((b - barPhase + 4000) / 4);
-    if (barIdx < 0 || barIdx >= numBars) continue;
+    const barIdx = Math.max(0, Math.min(numBars - 1, Math.floor((b - barPhase) / 4) + 1));
     const f0 = Math.max(
       0,
       Math.min(numFrames - 1, Math.round(((beatGridMs[b] - windowCenterOffsetMs) / 1000) * frameRate))
     );
     const f1 = Math.min(numFrames, f0 + Math.max(4, Math.round((beatMs / 1000) * frameRate)));
     let rmsSum = 0;
+    let drumSum = 0;
+    let maxKickInBeat = 0;
     let maxFl = 0;
     for (let f = f0; f < f1; f++) {
       rmsSum += frameRms[f] / p90Rms;
+      drumSum += drumEnv[f] / p96Flux;
+      if (kickFluxArr[f] > maxKickInBeat) maxKickInBeat = kickFluxArr[f];
       if (flux[f] > maxFl) maxFl = flux[f] / p90Flux;
     }
-    const meanBeatRms = rmsSum / Math.max(1, f1 - f0);
+    const lenF = Math.max(1, f1 - f0);
+    const meanBeatRms = rmsSum / lenF;
     barEnergyArr[barIdx] += Math.min(1.4, meanBeatRms * 0.65 + maxFl * 0.35);
+    barDrumArr[barIdx] += drumSum / lenF;
+    if (maxKickInBeat > barKickArr[barIdx]) barKickArr[barIdx] = maxKickInBeat;
     barCounts[barIdx]++;
   }
+  const activeBarE: number[] = [];
+  const activeBarD: number[] = [];
+  const activeBarK: number[] = [];
   for (let i = 0; i < numBars; i++) {
-    barEnergyArr[i] = barCounts[i] > 0 ? barEnergyArr[i] / barCounts[i] : 0.5;
+    if (barCounts[i] > 0) {
+      barEnergyArr[i] /= barCounts[i];
+      barDrumArr[i] /= barCounts[i];
+      if (barEnergyArr[i] > 0.1) {
+        activeBarE.push(barEnergyArr[i]);
+        activeBarD.push(barDrumArr[i]);
+        activeBarK.push(barKickArr[i]);
+      }
+    } else {
+      barEnergyArr[i] = 0.5;
+    }
+  }
+  activeBarE.sort((a, b) => a - b);
+  activeBarD.sort((a, b) => a - b);
+  activeBarK.sort((a, b) => a - b);
+  const p80BarEnergy =
+    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.8)] : 0.7;
+  const p80BarDrum =
+    activeBarD.length > 0 ? activeBarD[Math.floor(activeBarD.length * 0.8)] : 0.0;
+  const p80BarKick =
+    activeBarK.length > 0 ? activeBarK[Math.floor(activeBarK.length * 0.8)] : 0.0;
+
+  // Detect first bar where real kick/bass groove or main hook engages (ignores high-frequency SFX/bird intros!)
+  const songHasDrums = p80BarDrum > 0.045;
+  const songHasKick = p80BarKick > 0.12;
+  let firstActiveBar = 0;
+  const maxIntroScanBar = Math.min(numBars - 1, 20);
+  for (let i = 0; i <= maxIntroScanBar; i++) {
+    if (barCounts[i] === 0) continue;
+    const kickOk = !songHasKick || barKickArr[i] >= p80BarKick * 0.3;
+    const drumEngaged =
+      songHasDrums &&
+      kickOk &&
+      barDrumArr[i] >= p80BarDrum * 0.3 &&
+      barEnergyArr[i] >= p80BarEnergy * 0.42;
+    const hookEngaged = !songHasDrums
+      ? barEnergyArr[i] >= p80BarEnergy * 0.45
+      : kickOk && barEnergyArr[i] >= p80BarEnergy * 0.78 && barDrumArr[i] >= p80BarDrum * 0.14;
+    if (drumEngaged || hookEngaged) {
+      firstActiveBar = i;
+      break;
+    }
+  }
+
+  // Detect last bar before trailing outro silence / fadeout
+  let lastActiveBar = numBars - 1;
+  while (lastActiveBar > firstActiveBar) {
+    if (
+      barCounts[lastActiveBar] > 0 &&
+      (barEnergyArr[lastActiveBar] >= p80BarEnergy * 0.25 ||
+        (songHasDrums && barDrumArr[lastActiveBar] >= p80BarDrum * 0.2))
+    ) {
+      break;
+    }
+    lastActiveBar--;
   }
 
   // Helper: evaluate genuine transient prominence inside ±radiusMs of a grid slot!
@@ -560,14 +653,14 @@ export function analyzeAudioAndGenerateCharts(
     const drumSalience = dPeak / Math.max(p90Flux * 0.14, localMeanDrum * 0.85 + p90Flux * 0.08);
     const melSalience = mPeak / Math.max(p90Flux * 0.1, localMeanMel * 0.85 + p90Flux * 0.06);
 
-    // Sub-frame parabolic interpolation + 55/45 grid blend
+    // Lock strongly to musical grid (82% grid + 18% onset peak) so 8th/16th spacing stays crisp!
     const left = flux[peakF - 1];
     const right = flux[peakF + 1];
     const denom = left - 2 * peakVal + right;
     const delta =
       Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (left - right)) / denom)) : 0;
     const exactPeakMs = ((peakF + delta) / frameRate) * 1000 + windowCenterOffsetMs;
-    const snappedMs = Math.round(slotMs * 0.45 + exactPeakMs * 0.55);
+    const snappedMs = Math.round(slotMs * 0.82 + exactPeakMs * 0.18);
 
     const kVal = Math.max(kickFluxArr[peakF - 1], kickFluxArr[peakF], kickFluxArr[peakF + 1]) * 2.0;
     const sVal = Math.max(snareFluxArr[peakF - 1], snareFluxArr[peakF], snareFluxArr[peakF + 1]) * 1.45;
@@ -631,6 +724,7 @@ export function analyzeAudioAndGenerateCharts(
         : Math.max(88, beatMs * 0.21);
 
     let lastTimeMs = 600;
+    let grooveEntered = firstActiveBar === 0 && !songHasDrums;
 
     for (let b = 0; b < beatGridMs.length - 1; b++) {
       const b0 = beatGridMs[b];
@@ -639,7 +733,8 @@ export function analyzeAudioAndGenerateCharts(
       if (span < 220 || span > 900) continue;
 
       const beatInBar = (b - barPhase + 4000) % 4;
-      const barIndex = Math.floor((b - barPhase + 4000) / 4);
+      const barIndex = Math.max(0, Math.min(numBars - 1, Math.floor((b - barPhase) / 4) + 1));
+      if (barIndex < firstActiveBar || barIndex > lastActiveBar) continue;
 
       const sQuarter = evaluateSlot(b0, 26, 0, beatInBar, barIndex);
       const sEighth = evaluateSlot(b0 + span * 0.5, 22, 2, beatInBar, barIndex);
@@ -662,6 +757,23 @@ export function analyzeAudioAndGenerateCharts(
       for (const slot of beatSlots) {
         if (!slot) continue;
         if (slot.timeMs - lastTimeMs < minGapMs) continue;
+
+        // Inside firstActiveBar, wait for the actual beat/kick drop before emitting the first note
+        if (!grooveEntered) {
+          if (
+            (!songHasKick || slot.role === 'kick' || kickFluxArr[slot.frameIdx] > p80BarKick * 0.28) &&
+            (slot.drumSalience >= 0.72 || (slot.prominence >= 0.6 && slot.rmsRatio >= 0.34))
+          ) {
+            grooveEntered = true;
+          } else {
+            continue;
+          }
+        }
+
+        // Prevent reverb/fadeout notes in trailing outro seconds
+        if (slot.timeMs > songDurMs - 4000 && slot.rmsRatio < 0.22 && slot.drumSalience < 0.7) {
+          continue;
+        }
 
         // Quiet breakdown / verse sections demand cleaner transients; dense choruses reward punch!
         const isQuietSection = slot.barEnergy < 0.44;
@@ -776,12 +888,15 @@ export function analyzeAudioAndGenerateCharts(
             lane = lastLeftLane === 1 ? 0 : 1;
           }
         }
-      } else if (c.beatInBar === 2 && c.subIndex === 0 && c.role === 'kick') {
-        // Beat 3 Kick: complementary outer anchor across the highway
+      } else if (c.subIndex === 0 && c.beatInBar === 1) {
+        // Beat 2 backbeat pocket: inner contrast (Outer 0 -> Inner 2; Outer 3 -> Inner 1)
+        lane = grooveAnchor === 0 ? 2 : 1;
+      } else if (c.subIndex === 0 && c.beatInBar === 2) {
+        // Beat 3 pulse: complementary outer anchor across the highway
         lane = grooveAnchor === 0 ? 3 : 0;
-      } else if (c.role === 'snare' && (c.beatInBar === 1 || c.beatInBar === 3)) {
-        // Snare Backbeat on Beats 2 & 4: tight inner pocket (1 / 2) alternating against previous hand
-        lane = prevHand === 0 ? 2 : 1;
+      } else if (c.subIndex === 0 && c.beatInBar === 3) {
+        // Beat 4 turnaround backbeat
+        lane = grooveAnchor === 0 ? 1 : 2;
       } else if (c.role === 'melody') {
         if (Math.abs(dPitch) > 0.048) {
           // Vocal / Lead melody motion: clean +/-1 column step following pitch rise/fall
@@ -813,8 +928,8 @@ export function analyzeAudioAndGenerateCharts(
         }
       }
 
-      // Anti-jack & Anti-spam protection: never repeat same lane under 310ms or stack 3+ same-hand hits
-      if (lane === prevLane && dtPrev < 310) {
+      // Anti-jack & Anti-spam protection: never repeat same lane under 480ms or stack 3+ same-hand hits
+      if (lane === prevLane && dtPrev < 480) {
         lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
       } else if ((lane < 2 ? 0 : 1) === prevHand && sameHandStreak >= 2 && dtPrev < 380) {
         lane = prevHand === 0 ? (lastRightLane === 3 ? 2 : 3) : lastLeftLane === 0 ? 1 : 0;
