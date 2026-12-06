@@ -131,6 +131,8 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     timingCount: 0,
     counts: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 } as Record<Judgment, number>,
     lanePressed: [false, false, false, false],
+    laneHitFlash: [0, 0, 0, 0],
+    laneHitColor: ['#00e5ff', '#84ff9f', '#84ff9f', '#00e5ff'],
     isTouchMode,
     particles: [] as Particle[],
     glassShards: [] as GlassShard[],
@@ -141,6 +143,7 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     finaleActive: false,
     finaleTimer: 0,
     pendingResult: null as PlayResult | null,
+    failed: false,
     finished: false,
     paused: false,
   };
@@ -157,6 +160,12 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isPaused, setIsPaused] = useState(false);
+  const [isGameOver, setIsGameOver] = useState(false);
+  const [failStats, setFailStats] = useState<{ pct: number; score: number; acc: string }>({
+    pct: 0,
+    score: 0,
+    acc: '0.0%',
+  });
   const [loadingAudio, setLoadingAudio] = useState(true);
 
   const stateRef = useRef(createInitialState([], detectTouch()));
@@ -219,6 +228,21 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     [triggerCutIn, triggerShatterBurst]
   );
 
+  const triggerGameOver = useCallback(() => {
+    const st = stateRef.current;
+    if (st.failed || st.finished || st.finaleActive) return;
+    st.failed = true;
+    st.finished = true;
+    audioEngine.stopSong();
+    audioEngine.playGlassShatterAndTheurgy();
+    triggerShatterBurst('#ff4d6d', 30);
+
+    const durMs = Math.max(1000, (audioEngine.getDurationSec() || song.durationSec) * 1000);
+    const pct = Math.min(99, Math.max(1, Math.round((st.smoothTimeMs / durMs) * 100)));
+    setFailStats({ pct, score: st.score, acc: st.liveAccuracyStr });
+    setIsGameOver(true);
+  }, [song.durationSec, triggerShatterBurst]);
+
   const applyJudgment = useCallback(
     (
       judgment: Judgment,
@@ -239,17 +263,30 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
       if (judgment === 'MISS') {
         st.combo = 0;
-        st.hp = Math.max(5, st.hp - 8);
+        const dmg = 10;
+        if (settingsRef.current.noFail) {
+          st.hp = Math.max(1, st.hp - dmg);
+        } else {
+          st.hp = Math.max(0, st.hp - dmg);
+        }
         audioEngine.playHitSfx('MISS');
         st.judges.push({ text: 'MISS', color: '#ff4d6d', x: hitX, y: hitY - 22, age: 0 });
+        if (!settingsRef.current.noFail && st.hp <= 0) {
+          triggerGameOver();
+        }
         return;
       }
 
       st.combo += 1;
       if (st.combo > st.maxCombo) st.maxCombo = st.combo;
+      const hpHeal = judgment === 'PERFECT' ? 1.5 : judgment === 'GREAT' ? 0.8 : 0.2;
+      st.hp = Math.min(100, st.hp + hpHeal);
 
       const jColor =
         judgment === 'PERFECT' ? '#00e5ff' : judgment === 'GREAT' ? '#84ff9f' : '#fde047';
+
+      st.laneHitFlash[note.lane] = judgment === 'PERFECT' ? 0.22 : 0.16;
+      st.laneHitColor[note.lane] = jColor;
 
       // Track signed Early/Late error in ms
       st.timingSumMs += deltaMs;
@@ -258,6 +295,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       if (st.timingMarks.length > 16) st.timingMarks.shift();
 
       const isFever = nowMs < st.theurgyActiveUntilMs;
+      const trackColor = isFever ? '#ffe047' : st.combo >= 50 ? '#84ff9f' : ACCENT;
       const isOneMore = nowMs < st.oneMoreUntilMs;
       const base = judgment === 'PERFECT' ? 1000 : judgment === 'GREAT' ? 700 : 350;
       const comboMult = 1 + Math.min(1.5, Math.floor(st.combo / 10) * 0.1);
@@ -302,7 +340,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
       spawnParticles(hitX, hitY, jColor, judgment === 'PERFECT' ? 16 : 9, note.type !== 'tap');
     },
-    [spawnParticles, triggerCutIn, triggerShatterBurst]
+    [spawnParticles, triggerCutIn, triggerGameOver, triggerShatterBurst]
   );
 
   const completeAndProceedToResults = useCallback(() => {
@@ -347,6 +385,8 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       avgTimingOffsetMs,
       theurgiesTriggered: st.theurgiesTriggered,
       shiftsTriggered: st.shiftsTriggered,
+      cleared: true,
+      noFailUsed: settingsRef.current.noFail,
     };
 
     audioEngine.playGlassShatterAndTheurgy();
@@ -410,8 +450,17 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   const releaseLane = useCallback((lane: number) => {
     const st = stateRef.current;
     st.lanePressed[lane] = false;
+    const nowMs = st.clockInitialized
+      ? st.smoothTimeMs
+      : audioEngine.getCurrentTimeMs() - settingsRef.current.audioOffsetMs;
+
     for (const n of st.notes) {
-      if (n.holding && n.lane === lane) n.holding = false;
+      if (n.holding && n.lane === lane) {
+        n.holding = false;
+        if (n.durationMs && nowMs < n.timeMs + n.durationMs - 140) {
+          n.holdReleased = true;
+        }
+      }
     }
   }, []);
 
@@ -420,6 +469,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     audioEngine.stopSong();
     setLoadingAudio(true);
     setIsPaused(false);
+    setIsGameOver(false);
 
     const chartSource = song.charts[difficulty] || song.charts.normal;
     const wasTouch = stateRef.current.isTouchMode || detectTouch();
@@ -741,6 +791,9 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       const progress = Math.min(1, Math.max(0, (nowMs + cfg.audioOffsetMs) / (durationSec * 1000)));
 
       if (!st.paused && !st.finished && !isLoading && st.countdownTimer <= 0) {
+        for (let c = 0; c < 4; c++) {
+          if (st.laneHitFlash[c] > 0) st.laneHitFlash[c] = Math.max(0, st.laneHitFlash[c] - dt);
+        }
         while (
           st.firstActiveIdx < st.notes.length &&
           (st.notes[st.firstActiveIdx].missed ||
@@ -755,6 +808,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
           if (!n.hit && !n.missed && nowMs - n.timeMs > MISS_AFTER) {
             n.missed = true;
             applyJudgment('MISS', n, centerX - botW / 2 + (botW / 4) * (n.lane + 0.5), judgeY, nowMs);
+            if (st.failed) break;
           }
           if (n.holding && n.durationMs && !n.holdCompleted) {
             const endMs = n.timeMs + n.durationMs;
@@ -764,6 +818,18 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
               st.score += 500;
               st.combo += 1;
               if (st.combo > st.maxCombo) st.maxCombo = st.combo;
+              const hx = centerX - botW / 2 + (botW / 4) * (n.lane + 0.5);
+              st.laneHitFlash[n.lane] = 0.24;
+              st.laneHitColor[n.lane] = '#84ff9f';
+              st.judges.push({
+                text: 'HOLD!',
+                subText: '+500',
+                color: '#84ff9f',
+                x: hx,
+                y: judgeY - 26,
+                age: 0,
+              });
+              spawnParticles(hx, judgeY, '#84ff9f', 12, true);
             } else if (nowMs - (n.lastTickMs || n.timeMs) >= 120) {
               n.lastTickMs = nowMs;
               const fever = nowMs < st.theurgyActiveUntilMs;
@@ -784,6 +850,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       }
 
       const isFever = nowMs < st.theurgyActiveUntilMs;
+      const trackColor = isFever ? '#ffe047' : st.combo >= 50 ? '#84ff9f' : ACCENT;
 
       // 1. Background (using cached gradient!)
       ctx.fillStyle = (isFever ? bgGradFever : bgGradNormal) || '#020716';
@@ -841,7 +908,20 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       const approachMs = 1000 / cfg.noteSpeed;
       const slopeRatio = (h - topY) / (judgeY - topY);
       const bottomEdgeW = topW + (botW - topW) * slopeRatio;
-      const trackColor = isFever ? '#ffe047' : ACCENT;
+
+      if (st.combo >= 25 || isFever) {
+        ctx.save();
+        ctx.strokeStyle = isFever ? '#ffe047' : '#00e5ff';
+        ctx.globalAlpha = 0.22 + Math.sin(nowPerf * 0.01) * 0.1;
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(centerX - topW / 2, topY);
+        ctx.lineTo(centerX - bottomEdgeW / 2, h);
+        ctx.moveTo(centerX + topW / 2, topY);
+        ctx.lineTo(centerX + bottomEdgeW / 2, h);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       ctx.save();
       ctx.fillStyle = 'rgba(2, 8, 22, 0.94)';
@@ -898,9 +978,47 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
         const rx = (xJudgeL + xJudgeR) * 0.5;
         const rw = (xJudgeR - xJudgeL) * 0.86;
-        ctx.fillStyle = isHeld ? '#ffffff' : `${colColor}33`;
-        ctx.strokeStyle = isHeld ? '#ffffff' : colColor;
-        ctx.lineWidth = isHeld ? 3.5 : 2.5;
+        const flash = st.laneHitFlash[c];
+        const flashCol = st.laneHitColor[c];
+        const holdingNow = st.notes.some(
+          (n) => n.holding && n.lane === c && !n.holdCompleted
+        );
+
+        if (flash > 0) {
+          const p = 1 - flash / 0.24;
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - p);
+          ctx.strokeStyle = flashCol;
+          ctx.lineWidth = 3;
+          const expand = p * 22;
+          ctx.strokeRect(
+            rx - rw / 2 - expand * 0.5,
+            judgeY - 7 - expand * 0.4,
+            rw + expand,
+            14 + expand * 0.8
+          );
+          ctx.restore();
+        }
+        if (holdingNow) {
+          const pulse = 3 + Math.sin(nowPerf * 0.03) * 2;
+          ctx.save();
+          ctx.strokeStyle = '#ffffff';
+          ctx.globalAlpha = 0.75;
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(rx - rw / 2 - pulse, judgeY - 9 - pulse * 0.5, rw + pulse * 2, 18 + pulse);
+          ctx.restore();
+        }
+
+        ctx.fillStyle =
+          flash > 0
+            ? flashCol
+            : holdingNow
+            ? '#ffffff'
+            : isHeld
+            ? '#ffffff'
+            : `${colColor}33`;
+        ctx.strokeStyle = flash > 0 ? '#ffffff' : isHeld ? '#ffffff' : colColor;
+        ctx.lineWidth = isHeld || flash > 0 ? 3.5 : 2.5;
         ctx.fillRect(rx - rw / 2, judgeY - 7, rw, 14);
         ctx.strokeRect(rx - rw / 2, judgeY - 7, rw, 14);
 
@@ -948,10 +1066,11 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
       for (let idx = st.firstActiveIdx; idx < st.notes.length; idx++) {
         const n = st.notes[idx];
-        if (n.missed || (n.hit && !n.holding)) continue;
+        if (n.missed || (n.hit && !n.holding && !n.holdReleased)) continue;
+        if (n.holdReleased && n.durationMs && nowMs > n.timeMs + n.durationMs) continue;
         const dtMs = n.timeMs - nowMs;
         if (dtMs > approachMs) break;
-        if (dtMs < -250 && !n.holding) continue;
+        if (dtMs < -250 && !n.holding && !n.holdReleased) continue;
 
         const head = project(n.holding ? 1 : 1 - dtMs / approachMs);
         const colFrac = (n.lane + 0.5) / 4;
@@ -964,8 +1083,19 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
           const tail = project(Math.max(0, Math.min(1, 1 - tailDt / approachMs)));
           const tx = centerX - tail.wSpan / 2 + tail.wSpan * colFrac;
           const tailW = (tail.wSpan / 4) * 0.56;
-          ctx.fillStyle =
-            n.lane === 1 || n.lane === 2 ? 'rgba(132, 255, 159, 0.52)' : 'rgba(0, 229, 255, 0.52)';
+          if (n.holdReleased) {
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.24)';
+          } else if (n.holding) {
+            ctx.fillStyle =
+              n.lane === 1 || n.lane === 2
+                ? 'rgba(132, 255, 159, 0.82)'
+                : 'rgba(0, 229, 255, 0.82)';
+          } else {
+            ctx.fillStyle =
+              n.lane === 1 || n.lane === 2
+                ? 'rgba(132, 255, 159, 0.5)'
+                : 'rgba(0, 229, 255, 0.5)';
+          }
           ctx.beginPath();
           ctx.moveTo(tx - tailW / 2, tail.y);
           ctx.lineTo(tx + tailW / 2, tail.y);
@@ -975,14 +1105,16 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
           ctx.fill();
         }
 
-        const col = n.type === 'shift' ? '#ffe047' : n.type === 'theurgy' ? '#ff4d94' : LANE_COLORS[n.lane];
-        ctx.fillStyle = col;
-        ctx.fillRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(nx - noteW * 0.35, head.y - noteH * 0.18, noteW * 0.7, noteH * 0.36);
-        ctx.strokeStyle = '#020617';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
+        if (!n.holdReleased) {
+          const col = n.type === 'shift' ? '#ffe047' : n.type === 'theurgy' ? '#ff4d94' : LANE_COLORS[n.lane];
+          ctx.fillStyle = col;
+          ctx.fillRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(nx - noteW * 0.35, head.y - noteH * 0.18, noteW * 0.7, noteH * 0.36);
+          ctx.strokeStyle = '#020617';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(nx - noteW / 2, head.y - noteH / 2, noteW, noteH);
+        }
       }
       ctx.restore();
 
@@ -1201,7 +1333,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [activateTheurgy, applyJudgment, completeAndProceedToResults, difficulty, finishSong, song]);
+  }, [activateTheurgy, applyJudgment, completeAndProceedToResults, difficulty, finishSong, song, spawnParticles]);
 
   return (
     <div className="stage-root">
@@ -1227,7 +1359,44 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         </div>
       )}
 
-      {isPaused && (
+      {isGameOver && (
+        <div className="stage-overlay">
+          <div className="p3r-modal-card gameover">
+            <div className="p3r-tag danger-tag">DARK HOUR CONSUMED // HP 0%</div>
+            <h2>FIM DE COMBATE (GAME OVER)</h2>
+            <p className="pause-hint">
+              Progresso: <strong>{failStats.pct}%</strong> da faixa • Score:{' '}
+              <strong>{failStats.score.toLocaleString('pt-BR')}</strong> • Precisão:{' '}
+              <strong>{failStats.acc}</strong>
+            </p>
+            <div className="pause-actions">
+              <button className="p3r-btn primary" onClick={startNewRun}>
+                <RotateCcw size={18} /> TENTAR DE NOVO
+              </button>
+              <button
+                className="p3r-btn"
+                onClick={() => {
+                  onUpdateSettings({ ...settings, noFail: true });
+                  startNewRun();
+                }}
+              >
+                ATIVAR MODO SEM FALHA
+              </button>
+              <button
+                className="p3r-btn danger"
+                onClick={() => {
+                  audioEngine.stopSong();
+                  onExit();
+                }}
+              >
+                <LogOut size={18} /> VOLTAR AO MENU
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isPaused && !isGameOver && (
         <div className="stage-overlay">
           <div className="p3r-modal-card">
             <div className="p3r-tag">TARTARUS PAUSE MENU</div>

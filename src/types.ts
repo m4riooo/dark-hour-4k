@@ -16,6 +16,7 @@ export interface RuntimeNote extends BeatNote {
   missed?: boolean;
   holding?: boolean;
   holdCompleted?: boolean;
+  holdReleased?: boolean;
   lastTickMs?: number;
 }
 
@@ -49,6 +50,8 @@ export interface PlayResult {
   avgTimingOffsetMs: number;
   theurgiesTriggered: number;
   shiftsTriggered: number;
+  cleared: boolean;
+  noFailUsed?: boolean;
 }
 
 export interface SongBestRecord {
@@ -66,4 +69,5 @@ export interface UserSettings {
   sfxVolume: number;
   hitSoundMode: HitSoundMode;
   showTouchHints: boolean;
+  noFail: boolean;
 }

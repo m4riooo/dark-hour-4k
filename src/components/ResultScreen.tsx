@@ -29,6 +29,7 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
         <h1 className="result-song-title">{result.song.title}</h1>
         <div className="result-sub">
           TARTARUS 4K • {result.difficulty.toUpperCase()} • {timingTag}
+          {result.noFailUsed && ' • SEM FALHA'}
         </div>
 
         <div className="result-score-box">
@@ -38,6 +39,7 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
               TOTAL SCORE
               {isNewRecord && <span className="new-record">NOVO RECORDE!</span>}
               {result.fullCombo && <span className="fc-badge">FULL COMBO</span>}
+              {result.noFailUsed && <span className="nf-badge">NO FAIL</span>}
             </div>
             <div className="score-big">{result.score.toLocaleString('pt-BR')}</div>
             <div className="acc-line">

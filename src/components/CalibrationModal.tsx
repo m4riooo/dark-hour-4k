@@ -181,6 +181,17 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
               />
               <span>Mostrar guias de teclas / zonas de toque na tela</span>
             </label>
+
+            <label className="setting-check">
+              <input
+                type="checkbox"
+                checked={settings.noFail}
+                onChange={(e) =>
+                  onChange({ ...settings, noFail: e.target.checked })
+                }
+              />
+              <span>Modo Sem Falha (não dá Game Over se o HP zerar)</span>
+            </label>
           </div>
 
           <div className="calib-tester">

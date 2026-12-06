@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   sfxVolume: 0.6,
   hitSoundMode: 'soft',
   showTouchHints: true,
+  noFail: false,
 };
 
 // Keeps the old key format so records saved before this update still count
@@ -520,7 +521,15 @@ export const App: React.FC = () => {
                   <p className="controls-hint">
                     PC: D · F · J · K &nbsp;|&nbsp; iPhone: pads 1 · 2 · 3 · 4
                     <br />
-                    O THEURGY ativa sozinho quando a barra enche.
+                    <button
+                      type="button"
+                      className={`hp-mode-chip ${settings.noFail ? 'nofail' : 'real'}`}
+                      onClick={() =>
+                        setSettings((prev) => ({ ...prev, noFail: !prev.noFail }))
+                      }
+                    >
+                      {settings.noFail ? 'MODO: SEM FALHA (TREINO)' : 'MODO: HP REAL (GAME OVER)'}
+                    </button>
                   </p>
                   <button className="raid-launch-btn" onClick={handleStartBattle}>
                     <Play size={22} fill="currentColor" />
