@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Pause, Play, RotateCcw, LogOut } from 'lucide-react';
+import { Pause, Play, RotateCcw, LogOut, Volume2 } from 'lucide-react';
 import {
   Difficulty,
   Judgment,
@@ -23,6 +23,7 @@ interface RhythmStageProps {
   difficulty: Difficulty;
   settings: UserSettings;
   onFinish: (result: PlayResult) => void;
+  onUpdateSettings: (next: UserSettings) => void;
   onToggleHitSound: () => void;
   onExit: () => void;
 }
@@ -110,6 +111,10 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     firstActiveIdx: 0,
     smoothTimeMs: 0,
     clockInitialized: false,
+    countdownTimer: 0,
+    countdownMax: 1.8,
+    countdownMode: 'none' as 'none' | 'start' | 'resume',
+    countdownBeatShown: 4,
     score: 0,
     lastFormattedScoreVal: -1,
     lastFormattedScoreStr: '0000000',
@@ -146,6 +151,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   difficulty,
   settings,
   onFinish,
+  onUpdateSettings,
   onToggleHitSound,
   onExit,
 }) => {
@@ -158,6 +164,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   loadingAudioRef.current = loadingAudio;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const runIdRef = useRef(0);
 
   const spawnParticles = useCallback(
     (x: number, y: number, color: string, count = 14, shard = false) => {
@@ -355,7 +362,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         if (st.finaleTimer > 0.45) completeAndProceedToResults();
         return;
       }
-      if (st.paused || st.finished || loadingAudio) return;
+      if (st.paused || st.finished || loadingAudio || st.countdownTimer > 0) return;
 
       st.lanePressed[lane] = true;
       const nowMs = st.clockInitialized
@@ -409,6 +416,8 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   }, []);
 
   const startNewRun = useCallback(async () => {
+    const myRunId = ++runIdRef.current;
+    audioEngine.stopSong();
     setLoadingAudio(true);
     setIsPaused(false);
 
@@ -426,30 +435,57 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     stateRef.current = st;
 
     try {
-      await audioEngine.playSong(song, 0, () => finishSong());
+      await audioEngine.prepareSongBuffer(song);
+      if (myRunId !== runIdRef.current) return;
+      // Start 1.8s countdown (3 · 2 · 1) so player gets ready & sees first notes approaching!
+      st.countdownMode = 'start';
+      st.countdownMax = 1.8;
+      st.countdownTimer = 1.8;
+      st.countdownBeatShown = 4;
+      st.smoothTimeMs = -1800 - settingsRef.current.audioOffsetMs;
+      st.clockInitialized = true;
     } catch (err) {
       console.error(err);
     } finally {
-      setLoadingAudio(false);
+      if (myRunId === runIdRef.current) {
+        setLoadingAudio(false);
+      }
     }
-  }, [difficulty, finishSong, song]);
+  }, [difficulty, song]);
 
   useEffect(() => {
     startNewRun();
-    return () => audioEngine.stopSong();
+    return () => {
+      runIdRef.current++;
+      audioEngine.stopSong();
+    };
   }, [startNewRun]);
 
   const togglePause = useCallback(() => {
     const st = stateRef.current;
-    if (st.finished || st.finaleActive) return;
+    if (st.finished || st.finaleActive || loadingAudioRef.current) return;
     if (!st.paused) {
       st.paused = true;
-      audioEngine.pauseSong();
+      if (audioEngine.isPlaying()) {
+        audioEngine.pauseSong();
+      }
       setIsPaused(true);
     } else {
       st.paused = false;
-      audioEngine.resumeSong();
       setIsPaused(false);
+      // Always give a clean 3 · 2 · 1 countdown before music resumes!
+      if (st.smoothTimeMs < 0) {
+        st.countdownMode = 'start';
+        st.countdownMax = 1.5;
+        st.countdownTimer = 1.5;
+        st.countdownBeatShown = 4;
+        st.smoothTimeMs = -1500 - settingsRef.current.audioOffsetMs;
+      } else {
+        st.countdownMode = 'resume';
+        st.countdownMax = 1.5;
+        st.countdownTimer = 1.5;
+        st.countdownBeatShown = 4;
+      }
     }
   }, []);
 
@@ -652,9 +688,39 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         return;
       }
 
+      // Countdown state (3 · 2 · 1) on Start or Resume
+      if (!st.paused && !isLoading && st.countdownTimer > 0) {
+        st.countdownTimer -= dt;
+        const stepSec = st.countdownMax / 3;
+        const curNum = Math.max(1, Math.ceil(st.countdownTimer / stepSec));
+        if (curNum < st.countdownBeatShown && st.countdownTimer > 0) {
+          st.countdownBeatShown = curNum;
+          audioEngine.playMetronomeClick(curNum === 1);
+        }
+
+        if (st.countdownMode === 'start') {
+          st.smoothTimeMs += dt * 1000;
+        }
+
+        if (st.countdownTimer <= 0) {
+          const finishedMode = st.countdownMode;
+          st.countdownTimer = 0;
+          st.countdownMode = 'none';
+          if (finishedMode === 'start') {
+            st.clockInitialized = false;
+            audioEngine.playSong(song, 0, () => finishSong()).catch(() => {});
+          } else if (finishedMode === 'resume') {
+            st.clockInitialized = false;
+            audioEngine.resumeSong();
+          }
+        }
+      }
+
       // Phase-Locked Smooth Visual Clock: eliminates WebAudio discrete quantum judder!
       const rawAudioMs = audioEngine.getCurrentTimeMs() - cfg.audioOffsetMs;
-      if (st.paused || isLoading || !audioEngine.isPlaying()) {
+      if (st.countdownTimer > 0) {
+        // Keep countdown smoothTimeMs untouched (scrolling -1800->0 on start, or frozen on resume)
+      } else if (st.paused || isLoading || !audioEngine.isPlaying()) {
         st.smoothTimeMs = rawAudioMs;
         st.clockInitialized = true;
       } else if (!st.clockInitialized) {
@@ -674,7 +740,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       const durationSec = Math.max(1, audioEngine.getDurationSec() || song.durationSec);
       const progress = Math.min(1, Math.max(0, (nowMs + cfg.audioOffsetMs) / (durationSec * 1000)));
 
-      if (!st.paused && !st.finished && !isLoading) {
+      if (!st.paused && !st.finished && !isLoading && st.countdownTimer <= 0) {
         while (
           st.firstActiveIdx < st.notes.length &&
           (st.notes[st.firstActiveIdx].missed ||
@@ -1103,13 +1169,39 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       }
       ctx.restore();
 
+      // Countdown 3 · 2 · 1 Overlay
+      if (st.countdownTimer > 0 && !st.paused && !isLoading) {
+        const stepSec = st.countdownMax / 3;
+        const num = Math.max(1, Math.ceil(st.countdownTimer / stepSec));
+        const frac = (st.countdownTimer % stepSec) / stepSec;
+        const scale = 1 + frac * 0.35;
+
+        ctx.save();
+        ctx.translate(centerX, h * 0.44);
+        ctx.scale(scale, scale);
+        ctx.textAlign = 'center';
+        ctx.font = 'italic 900 72px "Anton", sans-serif';
+        ctx.fillStyle = '#020617';
+        ctx.fillText(`${num}`, 4, 4);
+        ctx.fillStyle = num === 1 ? '#84ff9f' : '#00e5ff';
+        ctx.fillText(`${num}`, 0, 0);
+        ctx.font = 'italic 800 13px "Chakra Petch", sans-serif';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(
+          st.countdownMode === 'resume' ? 'RETOMANDO...' : 'PREPARE-SE!',
+          0,
+          24
+        );
+        ctx.restore();
+      }
+
       ctx.restore();
       rafId = requestAnimationFrame(render);
     };
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [activateTheurgy, applyJudgment, completeAndProceedToResults, difficulty, song]);
+  }, [activateTheurgy, applyJudgment, completeAndProceedToResults, difficulty, finishSong, song]);
 
   return (
     <div className="stage-root">
@@ -1144,6 +1236,50 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
               iPhone: toque nos pads 1 · 2 · 3 · 4 | PC: D · F · J · K — o THEURGY ativa sozinho
               quando a barra enche.
             </p>
+            <div className="pause-volume-grid">
+              <label className="setting-row">
+                <span>
+                  <Volume2 size={14} /> Volume da Música ({Math.round(settings.musicVolume * 100)}%)
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={settings.musicVolume}
+                  onChange={(e) => {
+                    const musicVolume = Number(e.target.value);
+                    audioEngine.setAudioPreferences(
+                      musicVolume,
+                      settings.sfxVolume,
+                      settings.hitSoundMode
+                    );
+                    onUpdateSettings({ ...settings, musicVolume });
+                  }}
+                />
+              </label>
+
+              <label className="setting-row">
+                <span>Volume de Efeitos ({Math.round(settings.sfxVolume * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={settings.sfxVolume}
+                  onChange={(e) => {
+                    const sfxVolume = Number(e.target.value);
+                    audioEngine.setAudioPreferences(
+                      settings.musicVolume,
+                      sfxVolume,
+                      settings.hitSoundMode
+                    );
+                    onUpdateSettings({ ...settings, sfxVolume });
+                  }}
+                />
+              </label>
+            </div>
+
             <div className="pause-actions">
               <button className="p3r-btn primary" onClick={togglePause}>
                 <Play size={18} /> CONTINUAR

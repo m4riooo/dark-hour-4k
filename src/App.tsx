@@ -539,6 +539,7 @@ export const App: React.FC = () => {
           difficulty={difficulty}
           settings={settings}
           onFinish={handleFinishStage}
+          onUpdateSettings={setSettings}
           onToggleHitSound={cycleHitSoundMode}
           onExit={() => setScreen('hub')}
         />
