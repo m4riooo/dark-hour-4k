@@ -584,7 +584,7 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
     setCustomBpm(analyzed.bpm);
     commitNotes(() => analyzed.charts[editDiff]);
     setStatusMsg(
-      `Auto-Beatmap v17 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM${shiftHalfBeat ? ' +1/2' : ''}).`
+      `Auto-Beatmap v18 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM${shiftHalfBeat ? ' +1/2' : ''}).`
     );
   };
 

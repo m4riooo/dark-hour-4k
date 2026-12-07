@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 17;
+export const CURRENT_CHART_VERSION = 18;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -103,6 +103,9 @@ interface GridSlot {
   melodyPitch: number;
   rmsRatio: number;
   barEnergy: number;
+  atkRel: number;
+  fluxRel: number;
+  isDynamicSection: boolean;
 }
 
 /**
@@ -271,10 +274,12 @@ export function analyzeAudioAndGenerateCharts(
     hist0.set(curBands);
   }
 
-  // Smooth onset streams lightly (3-tap Hann)
+  // Smooth onset streams lightly (3-tap Hann) + sharp waveform envelope attack
   const flux = new Float32Array(numFrames);
   const drumEnv = new Float32Array(numFrames);
   const melEnv = new Float32Array(numFrames);
+  const rmsAtk = new Float32Array(numFrames);
+  const isHiHatFrame = new Uint8Array(numFrames);
   for (let f = 1; f < numFrames - 1; f++) {
     flux[f] = rawFlux[f - 1] * 0.2 + rawFlux[f] * 0.6 + rawFlux[f + 1] * 0.2;
     const d0 = kickFluxArr[f - 1] * 2.1 + snareFluxArr[f - 1] * 1.6;
@@ -282,7 +287,42 @@ export function analyzeAudioAndGenerateCharts(
     const d2 = kickFluxArr[f + 1] * 2.1 + snareFluxArr[f + 1] * 1.6;
     drumEnv[f] = d0 * 0.25 + d1 * 0.5 + d2 * 0.25;
     melEnv[f] = melFluxArr[f - 1] * 0.25 + melFluxArr[f] * 0.5 + melFluxArr[f + 1] * 0.25;
+    if (f >= 4) {
+      const preMin = Math.min(frameRms[f - 1], frameRms[f - 2], frameRms[f - 3], frameRms[f - 4]);
+      rmsAtk[f] = Math.max(0, frameRms[f] - preMin);
+    }
   }
+
+  // Block-max table (~0.25s blocks) for fast O(16) local ±2s peak foreground envelope/flux lookup
+  const blockFrames = Math.max(8, Math.round(frameRate * 0.25));
+  const numBlocks = Math.ceil(numFrames / blockFrames);
+  const blockMaxAtk = new Float32Array(numBlocks);
+  const blockMaxFlux = new Float32Array(numBlocks);
+  for (let b = 0; b < numBlocks; b++) {
+    const f0 = b * blockFrames;
+    const f1 = Math.min(numFrames, f0 + blockFrames);
+    let ma = 0, mf = 0;
+    for (let f = f0; f < f1; f++) {
+      if (rmsAtk[f] > ma) ma = rmsAtk[f];
+      if (flux[f] > mf) mf = flux[f];
+    }
+    blockMaxAtk[b] = ma;
+    blockMaxFlux[b] = mf;
+  }
+  const getLocMaxAtk = (fCenter: number): number => {
+    const b0 = Math.max(0, Math.floor(fCenter / blockFrames) - 7);
+    const b1 = Math.min(numBlocks - 1, Math.floor(fCenter / blockFrames) + 7);
+    let mx = 0;
+    for (let b = b0; b <= b1; b++) if (blockMaxAtk[b] > mx) mx = blockMaxAtk[b];
+    return mx;
+  };
+  const getLocMaxFlux = (fCenter: number): number => {
+    const b0 = Math.max(0, Math.floor(fCenter / blockFrames) - 7);
+    const b1 = Math.min(numBlocks - 1, Math.floor(fCenter / blockFrames) + 7);
+    let mx = 0;
+    for (let b = b0; b <= b1; b++) if (blockMaxFlux[b] > mx) mx = blockMaxFlux[b];
+    return mx;
+  };
 
   // 3. Best Energetic Preview Start Point
   let bestPrevScore = -1;
@@ -345,6 +385,16 @@ export function analyzeAudioAndGenerateCharts(
   const normDrum = new Float32Array(numFrames);
   const normMel = new Float32Array(numFrames);
   for (let f = 0; f < numFrames; f++) {
+    if (
+      f >= 4 &&
+      highWhistleEnergy[f] > lowMidEnergy[f] * 1.2 &&
+      kickFluxArr[f] < p96Kick * 0.16 &&
+      snareFluxArr[f] < p96Snare * 0.18 &&
+      melFluxArr[f] < p96Mel * 0.45 &&
+      rmsAtk[f] < getLocMaxAtk(f) * 0.25
+    ) {
+      isHiHatFrame[f] = 1;
+    }
     const rmsHere = Math.max(frameRms[f], frameRms[Math.max(0, f - 1)]);
     if (rmsHere < silenceFloor) continue;
     const w0 = Math.max(0, f - normRad);
@@ -1068,7 +1118,8 @@ export function analyzeAudioAndGenerateCharts(
     radiusMs: number,
     subIndex: number,
     beatInBar: number,
-    barIndex: number
+    barIndex: number,
+    allowRmsAtkFallback = false
   ): GridSlot | null => {
     if (slotMs < 150 || slotMs > songDurMs - 450) return null;
 
@@ -1091,14 +1142,26 @@ export function analyzeAudioAndGenerateCharts(
     }
 
     if (peakF < 0) {
-      if (subIndex !== 0) return null;
-      let maxF = fStart;
-      for (let f = fStart + 1; f <= fEnd; f++) {
-        if (normFlux[f] > normFlux[maxF]) maxF = f;
+      if (allowRmsAtkFallback) {
+        let bestAtkF = fStart;
+        for (let f = fStart + 1; f <= fEnd; f++) {
+          if (rmsAtk[f] > rmsAtk[bestAtkF]) bestAtkF = f;
+        }
+        const locMxA = getLocMaxAtk(bestAtkF);
+        if (frameRms[bestAtkF] < silenceFloor || rmsAtk[bestAtkF] < Math.max(silenceFloor * 1.2, locMxA * 0.36)) {
+          return null;
+        }
+        peakF = bestAtkF;
+      } else {
+        if (subIndex !== 0) return null;
+        let maxF = fStart;
+        for (let f = fStart + 1; f <= fEnd; f++) {
+          if (normFlux[f] > normFlux[maxF]) maxF = f;
+        }
+        const preMin = Math.min(flux[maxF - 2], flux[maxF - 3], flux[maxF - 4]);
+        if (frameRms[maxF] < silenceFloor || flux[maxF] < preMin * 1.7 || normFlux[maxF] < 0.72) return null;
+        peakF = maxF;
       }
-      const preMin = Math.min(flux[maxF - 2], flux[maxF - 3], flux[maxF - 4]);
-      if (frameRms[maxF] < silenceFloor || flux[maxF] < preMin * 1.7 || normFlux[maxF] < 0.72) return null;
-      peakF = maxF;
     }
 
     const peakVal = flux[peakF];
@@ -1124,11 +1187,17 @@ export function analyzeAudioAndGenerateCharts(
       p99Flux * 0.085,
       Math.min(p99Flux * 0.22, scaledMean * 1.32 + p99Flux * 0.045)
     );
+    const atkPeakPre = Math.max(rmsAtk[Math.max(0, peakF - 1)], rmsAtk[peakF], rmsAtk[Math.min(numFrames - 1, peakF + 1)]);
+    const locMxAtkPre = getLocMaxAtk(peakF);
+    const hasStrongWaveformStrike =
+      locMxAtkPre >= Math.max(silenceFloor * 1.8, locRms36 * 0.22) &&
+      atkPeakPre / Math.max(silenceFloor * 0.55, locMxAtkPre * 0.9) >= 0.38;
     const hasRealAttack =
+      hasStrongWaveformStrike ||
       scaledPeak >= adaptiveGate ||
       (melEnv[peakF] * agc >= p99Mel * 0.26 && melEnv[peakF] * agc * 1.5 >= adaptiveGate);
     if (!hasRealAttack) return null;
-    if (subIndex !== 0 && rmsHere * agc < p90Rms * 0.24 && scaledPeak < p99Flux * 0.28) return null;
+    if (subIndex !== 0 && !hasStrongWaveformStrike && rmsHere * agc < p90Rms * 0.24 && scaledPeak < p99Flux * 0.28) return null;
 
     let preValley = peakVal;
     let postValley = peakVal;
@@ -1178,6 +1247,19 @@ export function analyzeAudioAndGenerateCharts(
     const barEnergy =
       barIndex >= 0 && barIndex < barEnergyArr.length ? barEnergyArr[barIndex] : 0.5;
 
+    const atkPeak = Math.max(
+      rmsAtk[Math.max(0, peakF - 2)],
+      rmsAtk[Math.max(0, peakF - 1)],
+      rmsAtk[peakF],
+      rmsAtk[Math.min(numFrames - 1, peakF + 1)],
+      rmsAtk[Math.min(numFrames - 1, peakF + 2)]
+    );
+    const locMxAtk = getLocMaxAtk(peakF);
+    const locMxFlux = getLocMaxFlux(peakF);
+    const atkRel = atkPeak / Math.max(silenceFloor * 0.55, locMxAtk * 0.9);
+    const fluxRel = peakVal / Math.max(fluxScale * 0.25, locMxFlux * 0.9);
+    const isDynamicSection = locMxAtk >= Math.max(silenceFloor * 1.8, locRms36 * 0.22);
+
     return {
       timeMs: snappedMs,
       frameIdx: peakF,
@@ -1193,6 +1275,9 @@ export function analyzeAudioAndGenerateCharts(
       melodyPitch: Math.min(1, Math.max(0, smoothPitch)),
       rmsRatio,
       barEnergy,
+      atkRel,
+      fluxRel,
+      isDynamicSection,
     };
   };
 
@@ -1270,6 +1355,53 @@ export function analyzeAudioAndGenerateCharts(
           : useTriplet
           ? [sQuarter, sTripA, sTripB]
           : [sQuarter, s16a, sEighth, s16b];
+
+      // For Merciless: capture up to 2 loud swung / syncopated foreground strikes per beat (e.g. off-grid guitar double-plucks) missed by fixed sub-windows!
+      if (diff === 'merciless' && !useTriplet && span >= 480) {
+        const fBeatStart = Math.max(4, Math.round(((b0 + 95 - windowCenterOffsetMs) / 1000) * frameRate));
+        const fBeatEnd = Math.min(numFrames - 5, Math.round(((b1 - 95 - windowCenterOffsetMs) / 1000) * frameRate));
+        const existingTimes = allSlots.filter((x): x is GridSlot => x !== null).map((x) => x.timeMs);
+        const candidates: { f: number; ms: number; sc: number }[] = [];
+        for (let f = fBeatStart; f <= fBeatEnd; f++) {
+          const msHere = Math.round((f / frameRate) * 1000 + windowCenterOffsetMs);
+          if (msHere < 150 || msHere > songDurMs - 450) continue;
+          if (existingTimes.some((t) => Math.abs(t - msHere) < 98)) continue;
+          const locMxAtk = getLocMaxAtk(f);
+          const atkHere = Math.max(rmsAtk[f - 1], rmsAtk[f], rmsAtk[f + 1]);
+          const atkR = atkHere / Math.max(silenceFloor * 0.55, locMxAtk * 0.9);
+          if (isHiHatFrame[f] && atkR < 0.34) continue;
+          const isAtkMax =
+            rmsAtk[f] >= rmsAtk[f - 1] &&
+            rmsAtk[f] >= rmsAtk[f + 1] &&
+            rmsAtk[f] >= silenceFloor * 1.4 &&
+            atkR >= 0.38;
+          const isFluxPeak = isPeakFrame[f] && atkR >= 0.38 && normFlux[f] >= 0.85;
+          if (isAtkMax || isFluxPeak) {
+            candidates.push({ f, ms: msHere, sc: atkR + normFlux[f] * 0.3 });
+          }
+        }
+        candidates.sort((a, b) => b.sc - a.sc);
+        const pickedMs: number[] = [];
+        for (const cand of candidates) {
+          if (pickedMs.length >= 2) break;
+          if (pickedMs.some((m) => Math.abs(m - cand.ms) < 102)) continue;
+          const extraSlot = evaluateSlot(
+            cand.ms,
+            14,
+            cand.ms < b0 + span * 0.5 ? 1 : 3,
+            beatInBar,
+            barIndex,
+            true
+          );
+          if (extraSlot && extraSlot.atkRel >= 0.38) {
+            allSlots.push(extraSlot);
+            pickedMs.push(extraSlot.timeMs);
+          }
+        }
+        if (pickedMs.length > 0) {
+          allSlots.sort((a, b) => (a?.timeMs ?? 1e9) - (b?.timeMs ?? 1e9));
+        }
+      }
       bundles.push({
         barIndex,
         beatInBar,
@@ -1337,7 +1469,7 @@ export function analyzeAudioAndGenerateCharts(
         ? Math.max(240, beatMs * 0.42)
         : diff === 'hard'
         ? Math.max(145, beatMs * 0.25)
-        : Math.max(105, beatMs * 0.17);
+        : Math.max(100, Math.min(108, beatMs * 0.14));
     let lastTimeMs = 0;
 
     for (const bun of bundles) {
@@ -1353,9 +1485,19 @@ export function analyzeAudioAndGenerateCharts(
         if (slot.timeMs - lastTimeMs < minGapMs) continue;
         if (slot.timeMs > songDurMs - 7000 && frameRms[slot.frameIdx] < Math.max(silenceFloor * 2.0, p90Rms * 0.18)) continue;
 
-        // Prevent lonely orphaned 16th notes without an anchoring quarter/8th neighbor
-        if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth)) continue;
-        if (slot.subIndex === 3 && !bun.sEighth) continue;
+        const isStrongMelEntry =
+          normMel[slot.frameIdx] >= 10.0 && slot.melSalience >= 1.45 && slot.prominence >= 0.48;
+        const isStrongFg = slot.isDynamicSection
+          ? slot.atkRel >= 0.38 || isStrongMelEntry
+          : slot.atkRel >= 0.36 || (slot.fluxRel >= 0.54 && slot.prominence >= 0.72) || slot.drumSalience >= 1.25;
+        // Reject faint sustain-decay rings / ghost bleed: dynamic sections require crisp waveform attack OR strong tonal note entry
+        const hasRealFgAttack = slot.isDynamicSection
+          ? slot.atkRel >= 0.34 || (normMel[slot.frameIdx] >= 8.2 && slot.melSalience >= 1.25)
+          : slot.atkRel >= 0.27 || slot.fluxRel >= 0.42 || slot.drumSalience >= 0.96;
+
+        // Prevent lonely orphaned 16th notes UNLESS it is a genuine loud syncopated double-hit
+        if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth) && !isStrongFg) continue;
+        if (slot.subIndex === 3 && !bun.sEighth && !isStrongFg) continue;
 
         const secIdx = Math.floor(slot.barIndex / 4);
         const p = slotPosInBar(slot);
@@ -1368,55 +1510,68 @@ export function analyzeAudioAndGenerateCharts(
         if (slot.subIndex === 0) {
           if (diff === 'normal') {
             keep =
-              slot.beatInBar === 0 || slot.beatInBar === 2
+              hasRealFgAttack &&
+              (slot.beatInBar === 0 || slot.beatInBar === 2
                 ? blendedProm >= 0.36 + secBias * 0.5 || slot.drumSalience >= 0.78 || slot.melSalience >= 0.86
-                : blendedProm >= (isQuietSection ? 0.44 : 0.4) || slot.drumSalience >= 0.84 || slot.melSalience >= 0.92;
+                : blendedProm >= (isQuietSection ? 0.44 : 0.4) || slot.drumSalience >= 0.84 || slot.melSalience >= 0.92);
           } else if (diff === 'hard') {
-            keep = blendedProm >= 0.32 + secBias || slot.drumSalience >= 0.8 || slot.melSalience >= 0.88;
+            keep =
+              hasRealFgAttack &&
+              (blendedProm >= 0.34 + secBias || slot.drumSalience >= 0.84 || slot.melSalience >= 0.9);
           } else {
-            keep = blendedProm >= 0.26 + secBias * 0.6 || slot.drumSalience >= 0.74 || slot.melSalience >= 0.82;
+            keep =
+              hasRealFgAttack &&
+              (blendedProm >= 0.32 + secBias * 0.5 || slot.drumSalience >= 0.82 || slot.melSalience >= 0.88);
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
-            // Normal: pure quarter-beat groove, plus ONLY unmistakable huge chorus hook syncopations
             keep =
+              hasRealFgAttack &&
               isChorusSection &&
               normFlux[slot.frameIdx] >= 1.85 &&
               slot.rmsRatio >= 0.42 &&
               blendedProm >= Math.max(p75Prom * 1.15, 1.1);
           } else if (diff === 'hard') {
-            // Hard: clean verse (quarter groove + standout melodic/snare 8ths), chorus unlocks full 8th drive
             if (isChorusSection) {
               keep =
-                blendedProm >= 0.7 ||
-                (slot.melSalience >= 1.24 && slot.prominence >= 0.56) ||
-                (slot.drumSalience >= 1.28 && slot.prominence >= 0.56);
+                hasRealFgAttack &&
+                (blendedProm >= 0.7 ||
+                  (slot.melSalience >= 1.24 && slot.prominence >= 0.56) ||
+                  (slot.drumSalience >= 1.28 && slot.prominence >= 0.56));
             } else {
               keep =
+                hasRealFgAttack &&
                 slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
                 (slot.melSalience >= 1.14 || slot.drumSalience >= 1.2);
             }
           } else {
-            // Merciless: ALWAYS richer than Hard on both quiet verses/intros and choruses!
+            // Merciless: drop weak sustain rings cleanly, keep all crisp melodic/drum 8ths!
             if (isChorusSection) {
               keep =
-                blendedProm >= 0.5 ||
-                (slot.melSalience >= 1.04 && slot.prominence >= 0.42) ||
-                (slot.drumSalience >= 1.08 && slot.prominence >= 0.42);
+                hasRealFgAttack &&
+                (blendedProm >= 0.5 ||
+                  (slot.melSalience >= 1.04 && slot.prominence >= 0.44) ||
+                  (slot.drumSalience >= 1.08 && slot.prominence >= 0.44));
             } else {
               keep =
-                slot.prominence >= (isQuietSection ? 0.66 : 0.62) &&
-                (slot.melSalience >= 1.04 || slot.drumSalience >= 1.08);
+                hasRealFgAttack &&
+                (isStrongFg ||
+                  (slot.prominence >= (isQuietSection ? 0.7 : 0.64) &&
+                    (slot.melSalience >= 1.06 || slot.drumSalience >= 1.1)));
             }
           }
         } else {
-          // 1/16 or triplet bursts (Merciless only): strictly standout chorus drum fills or fast vocal/guitar runs!
+          // 1/16 or triplet or syncopated hits (Merciless): chorus fills + standout loud intro/verse double-strikes!
           keep =
-            (hasEighthHit || slot.subIndex === 3) &&
-            isChorusSection &&
-            slot.prominence >= 0.78 &&
-            blendedProm >= 0.74 &&
-            slot.rmsRatio >= 0.3;
+            hasRealFgAttack &&
+            (isChorusSection
+              ? (hasEighthHit || slot.subIndex === 3) &&
+                slot.prominence >= 0.76 &&
+                blendedProm >= 0.72 &&
+                slot.rmsRatio >= 0.28
+              : slot.atkRel >= 0.38 &&
+                slot.prominence >= 0.42 &&
+                !isHiHatFrame[slot.frameIdx]);
         }
 
         if (keep) {
