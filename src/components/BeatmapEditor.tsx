@@ -577,7 +577,7 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
     const analyzed = analyzeAudioAndGenerateCharts(buf, song.id);
     commitNotes(() => analyzed.charts[editDiff]);
     setStatusMsg(
-      `Auto-Beatmap v11 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM).`
+      `Auto-Beatmap v12 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM).`
     );
   };
 

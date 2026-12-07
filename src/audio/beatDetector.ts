@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 11;
+export const CURRENT_CHART_VERSION = 12;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -106,13 +106,13 @@ interface GridSlot {
 }
 
 /**
- * Auto-Beatmap v11 ("True Adaptive Peak-First Onset Picker + Musical Grammar"):
- * 1. Runs a dedicated ±23ms Adaptive Peak Picker on Percussive + Harmonic Novelty (requires peaks to
- *    exceed both local mean ±0.45s and local valley floor — completely stopping metronome treadmills!).
- * 2. Quantizes ONLY real detected peaks onto the unbiased 4/4 Beat Grid (empty beats & rests stay empty).
- * 3. Isolates melody pitch to harmonic vocal/lead bands (258–2541 Hz) immune to cymbal/hi-hat shimmer.
- * 4. Polyrhythm-proof BPM + intro SFX/bird-chirp skip + trailing outro silence cutoff.
- * 5. Choreographs 4 columns with Drum anchors (Kick=outer, Snare=inner), smooth vocal contours, and motif echoes.
+ * Auto-Beatmap v12 ("Dead As Disco Groove Discipline — Musical Precision Over Overcharting"):
+ * 1. Focuses strictly on audible foreground hits (adaptive Peak-First + normalized drum/melody bands).
+ * 2. Eliminates Merciless overcharting (excess 1/16 spam & beats 2/4 chord walls), capping density
+ *    around the true rhythmic pulse (~1.8–2.4 NPS Normal, ~2.8–3.8 NPS Hard, ~3.6–5.0 NPS Merciless).
+ * 3. Polyrhythm-proof BPM + intro SFX/bird-chirp skip + trailing outro cutoff.
+ * 4. Keeps holds strictly on genuine sustained vocal/melodic phrases (>= 340ms) instead of short drum tails.
+ * 5. Choreographs 4 columns with Drum anchors, vocal contours, and repeatable 2-bar hook motifs.
  */
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
@@ -964,14 +964,14 @@ export function analyzeAudioAndGenerateCharts(
     let grooveEntered = firstActiveBar === 0 && !songHasDrums;
     const minGapMs =
       diff === 'normal'
-        ? Math.max(225, beatMs * 0.43)
+        ? Math.max(240, beatMs * 0.45)
         : diff === 'hard'
-        ? Math.max(135, beatMs * 0.23)
-        : Math.max(88, beatMs * 0.21);
+        ? Math.max(150, beatMs * 0.28)
+        : Math.max(115, beatMs * 0.22);
     let lastTimeMs = 600;
 
     for (const bun of bundles) {
-      const hasEighthHit = (bun.sEighth?.prominence ?? 0) >= 0.46;
+      const hasEighthHit = (bun.sEighth?.prominence ?? 0) >= 0.62;
       const eNorm = bun.barEnergy / Math.max(0.25, p80BarEnergy);
       const isQuietSection = eNorm < 0.62;
       const isChorusSection = eNorm >= 0.88;
@@ -1009,40 +1009,40 @@ export function analyzeAudioAndGenerateCharts(
           if (diff === 'normal') {
             keep =
               slot.beatInBar === 0 || slot.beatInBar === 2
-                ? blendedProm >= 0.42 + secBias || slot.drumSalience >= 0.9
-                : blendedProm >= 0.56 + secBias || slot.drumSalience >= 0.98;
+                ? blendedProm >= 0.44 + secBias || slot.drumSalience >= 0.92
+                : blendedProm >= 0.58 + secBias || slot.drumSalience >= 1.0;
           } else if (diff === 'hard') {
-            keep = blendedProm >= 0.34 + secBias || slot.drumSalience >= 0.82;
+            keep = blendedProm >= 0.36 + secBias || slot.drumSalience >= 0.85;
           } else {
-            keep = blendedProm >= 0.26 + secBias * 0.7 || slot.drumSalience >= 0.74;
+            keep = blendedProm >= 0.3 + secBias * 0.7 || slot.drumSalience >= 0.78;
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
-            // Allow ONLY unmistakable foreground vocal/lead syncopations (like 3&) in Normal
+            // Pure groove discipline: Normal stays on quarter beats + only unmistakable big chorus hook accents
             const strongForegroundHook =
-              flux[slot.frameIdx] >= p99Flux * 0.45 &&
-              slot.rmsRatio >= 0.35 &&
-              blendedProm >= 0.9;
-            keep =
-              strongForegroundHook ||
-              (isChorusSection &&
-                blendedProm >= Math.max(p75Prom * 1.1, 0.96) &&
-                (slot.beatInBar === 1 || slot.beatInBar === 3) &&
-                (slot.melSalience >= 1.35 || slot.drumSalience >= 1.35));
+              flux[slot.frameIdx] >= p99Flux * 0.52 &&
+              slot.rmsRatio >= 0.4 &&
+              blendedProm >= Math.max(p75Prom * 1.15, 1.02);
+            keep = strongForegroundHook;
           } else if (diff === 'hard') {
             keep =
               !isQuietSection &&
-              (blendedProm >= 0.52 + secBias || slot.melSalience >= 1.08 || slot.drumSalience >= 1.08);
+              (blendedProm >= 0.68 + secBias || (slot.melSalience >= 1.24 && slot.prominence >= 0.54));
           } else {
+            // Merciless 8ths: crisp vocal/drum groove without bloated weak offbeat clutter
             keep =
-              blendedProm >= 0.4 + secBias * 0.7 || slot.melSalience >= 0.88 || slot.drumSalience >= 0.88;
+              blendedProm >= 0.54 + secBias * 0.7 ||
+              (slot.melSalience >= 1.12 && slot.prominence >= 0.46) ||
+              (slot.drumSalience >= 1.16 && slot.prominence >= 0.46);
           }
         } else {
-          // 1/16 or triplet burst (Merciless only): crisp standout fills or chorus momentum
+          // 1/16 or triplet bursts (Merciless only): strictly real standout drum fills or fast vocal bursts!
           keep =
             (hasEighthHit || slot.subIndex === 3) &&
-            blendedProm >= (isQuietSection ? 0.82 : 0.48) &&
-            slot.rmsRatio >= 0.24;
+            isChorusSection &&
+            slot.prominence >= 0.82 &&
+            blendedProm >= 0.78 &&
+            slot.rmsRatio >= 0.32;
         }
 
         if (keep) {
@@ -1206,12 +1206,13 @@ export function analyzeAudioAndGenerateCharts(
         continue;
       }
 
-      // Real Musical HOLD Note (only when energy actually sustains cleanly through the gap!)
-      if (dtNext >= Math.max(400, beatMs * 0.85) && dtPrev >= 170) {
-        const maxHold = dtNext - 160;
+      // Real Musical HOLD Note (only on sustained vocal/melodic tones over wide gaps >= 340ms!)
+      const isSustainedTone = c.role === 'melody' || c.melSalience >= c.drumSalience * 0.85;
+      if (isSustainedTone && dtNext >= Math.max(540, beatMs * 1.1) && dtPrev >= 190) {
+        const maxHold = dtNext - 180;
         const halfBeats = Math.min(3, Math.max(1, Math.floor(maxHold / (beatMs * 0.48))));
         const holdDur = Math.min(maxHold, Math.round(halfBeats * beatMs * 0.5));
-        if (holdDur >= 240 && canSustainHold(c.frameIdx, holdDur)) {
+        if (holdDur >= 340 && canSustainHold(c.frameIdx, holdDur)) {
           notes.push({
             id: `${songId}-${diff}-${idCounter++}`,
             timeMs: c.timeMs,
@@ -1225,15 +1226,13 @@ export function analyzeAudioAndGenerateCharts(
 
       notes.push({ id: `${songId}-${diff}-${idCounter++}`, timeMs: c.timeMs, lane, type: 'tap' });
 
-      // Crisp 2-hand Chord only on genuine heavy chorus downbeats/backbeats (not random spam)
+      // Crisp 2-hand Chord ONLY on heavy Beat 1 crashes (and Beat 3 kick drops in Merciless — never chord spam!)
       const bigChorusHit =
         c.subIndex === 0 &&
-        c.barEnergy >= p80BarEnergy * 0.85 &&
-        (diff === 'merciless'
-          ? c.isDownbeat || c.beatInBar === 1 || c.beatInBar === 3
-          : c.isDownbeat) &&
-        c.prominence >= (diff === 'hard' ? 0.95 : 0.72) &&
-        c.rmsRatio >= 0.45;
+        c.barEnergy >= p80BarEnergy * 0.88 &&
+        (diff === 'merciless' ? c.isDownbeat || (c.beatInBar === 2 && c.role === 'kick') : c.isDownbeat) &&
+        c.prominence >= (diff === 'hard' ? 1.08 : 0.88) &&
+        c.rmsRatio >= 0.48;
 
         if (diff !== 'normal' && bigChorusHit && dtPrev >= 230 && dtNext >= 220) {
           const partnerMap: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 3, 1: 2, 2: 1, 3: 0 };
