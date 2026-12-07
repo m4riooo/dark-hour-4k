@@ -571,13 +571,20 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
     dragRef.current = { mode: 'none' };
   };
 
-  const handleAutoRegenerate = async () => {
+  const [customBpm, setCustomBpm] = useState<number>(song.bpm || 120);
+  const [shiftHalf, setShiftHalf] = useState<boolean>(false);
+
+  const handleAutoRegenerate = async (forcedBpm?: number, shiftHalfBeat?: boolean) => {
     setStatusMsg('Reanalisando frequências de áudio...');
     const buf = await audioEngine.prepareSongBuffer(song);
-    const analyzed = analyzeAudioAndGenerateCharts(buf, song.id);
+    const analyzed = analyzeAudioAndGenerateCharts(buf, song.id, {
+      forcedBpm,
+      shiftHalfBeat,
+    });
+    setCustomBpm(analyzed.bpm);
     commitNotes(() => analyzed.charts[editDiff]);
     setStatusMsg(
-      `Auto-Beatmap v13 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM).`
+      `Auto-Beatmap v14 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM${shiftHalfBeat ? ' +1/2' : ''}).`
     );
   };
 
@@ -800,8 +807,33 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
           <button className="p3r-btn small" onClick={handleUndo} disabled={undoStack.length === 0}>
             <Undo2 size={14} /> DESFAZER
           </button>
-          <button className="p3r-btn small" onClick={handleAutoRegenerate}>
+          <button className="p3r-btn small" onClick={() => handleAutoRegenerate()}>
             <Wand2 size={14} /> IA
+          </button>
+          <button
+            className="diff-pill"
+            title="Regerar com metade do BPM"
+            onClick={() => handleAutoRegenerate(Math.max(55, Math.round(customBpm * 5) / 10), shiftHalf)}
+          >
+            ÷2
+          </button>
+          <button
+            className="diff-pill"
+            title="Regerar com o dobro do BPM"
+            onClick={() => handleAutoRegenerate(Math.min(230, Math.round(customBpm * 20) / 10), shiftHalf)}
+          >
+            ×2
+          </button>
+          <button
+            className={`diff-pill ${shiftHalf ? 'active' : ''}`}
+            title="Deslocar batida em 1/2 tempo e regerar"
+            onClick={() => {
+              const nextShift = !shiftHalf;
+              setShiftHalf(nextShift);
+              handleAutoRegenerate(customBpm, nextShift);
+            }}
+          >
+            +½
           </button>
           <button className="p3r-btn small" onClick={handleExportJson} title="Exportar JSON">
             <Download size={14} />

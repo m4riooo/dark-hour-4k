@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 13;
+export const CURRENT_CHART_VERSION = 14;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -114,9 +114,15 @@ interface GridSlot {
  * 4. Keeps holds strictly on genuine sustained vocal/melodic phrases (>= 340ms) instead of short drum tails.
  * 5. Choreographs 4 columns with Drum anchors, vocal contours, and repeatable 2-bar hook motifs.
  */
+export interface AnalyzeChartOptions {
+  forcedBpm?: number;
+  shiftHalfBeat?: boolean;
+}
+
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
-  songId: string
+  songId: string,
+  options?: AnalyzeChartOptions
 ): AnalyzedAudioResult {
   const origSr = buffer.sampleRate;
   const ch0 = buffer.getChannelData(0);
@@ -451,15 +457,19 @@ export function analyzeAudioAndGenerateCharts(
   const maxLin = Math.max(1e-6, ...candMetrics.map((m) => m.linContrast));
   let winnerCoarse = coarseBestBpm;
   let winnerVal = -1;
-  for (const m of candMetrics) {
-    // Polyrhythms (4/3, 3/4, 1.5, 2/3) carry a gentle prior so only a decisive meter contrast wins over 1x comb
-    const ratio = m.cand / Math.max(1, coarseBestBpm);
-    const isOctaveOrBase = Math.abs(ratio - 1) < 0.04 || Math.abs(ratio - 0.5) < 0.04 || Math.abs(ratio - 2) < 0.04;
-    const polyPenalty = isOctaveOrBase ? 1.0 : 0.86;
-    const score = ((m.comb / maxComb) * 0.35 + (m.linContrast / maxLin) * 0.65) * polyPenalty;
-    if (score > winnerVal) {
-      winnerVal = score;
-      winnerCoarse = m.cand;
+  if (options?.forcedBpm && options.forcedBpm >= 50 && options.forcedBpm <= 240) {
+    winnerCoarse = options.forcedBpm;
+  } else {
+    for (const m of candMetrics) {
+      // Polyrhythms (4/3, 3/4, 1.5, 2/3) carry a gentle prior so only a decisive meter contrast wins over 1x comb
+      const ratio = m.cand / Math.max(1, coarseBestBpm);
+      const isOctaveOrBase = Math.abs(ratio - 1) < 0.04 || Math.abs(ratio - 0.5) < 0.04 || Math.abs(ratio - 2) < 0.04;
+      const polyPenalty = isOctaveOrBase ? 1.0 : 0.86;
+      const score = ((m.comb / maxComb) * 0.35 + (m.linContrast / maxLin) * 0.65) * polyPenalty;
+      if (score > winnerVal) {
+        winnerVal = score;
+        winnerCoarse = m.cand;
+      }
     }
   }
 
@@ -468,8 +478,10 @@ export function analyzeAudioAndGenerateCharts(
   let bestPhaseMs = 0;
   let fineBestScore = -1;
   const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 160000);
+  const searchMinBpm = options?.forcedBpm ? Math.max(50, winnerCoarse - 0.3) : Math.max(80, winnerCoarse - 1.2);
+  const searchMaxBpm = options?.forcedBpm ? Math.min(240, winnerCoarse + 0.3) : Math.min(180, winnerCoarse + 1.2);
 
-  for (let b = Math.max(80, winnerCoarse - 1.2); b <= Math.min(180, winnerCoarse + 1.2); b += 0.05) {
+  for (let b = searchMinBpm; b <= searchMaxBpm; b += 0.05) {
     const bMs = 60000 / b;
     for (let p = 0; p < 24; p++) {
       const phi = (p / 24) * bMs;
@@ -495,10 +507,12 @@ export function analyzeAudioAndGenerateCharts(
 
   // Stage-2 micro refinement at 0.02 BPM across up to 240s (eliminates late-song sync drift on 3-4 min tracks!)
   const fullTrackMs = Math.min(buffer.duration * 1000 - 600, 240000);
-  const stage1Bpm = exactBpm;
+  const stage1Bpm = options?.forcedBpm ? options.forcedBpm : exactBpm;
   const stage1Phase = bestPhaseMs;
   let stage2Best = -1;
-  for (let b = Math.max(80, stage1Bpm - 0.14); b <= Math.min(180, stage1Bpm + 0.14); b += 0.02) {
+  const s2Start = options?.forcedBpm ? stage1Bpm : Math.max(80, stage1Bpm - 0.14);
+  const s2End = options?.forcedBpm ? stage1Bpm : Math.min(180, stage1Bpm + 0.14);
+  for (let b = s2Start; b <= s2End + 0.001; b += 0.02) {
     const bMs = 60000 / b;
     for (let dp = -2; dp <= 2; dp++) {
       const phi = Math.max(0, stage1Phase + dp * (bMs / 48));
@@ -545,6 +559,10 @@ export function analyzeAudioAndGenerateCharts(
       bestFinePhaseScore = sc;
       bestPhaseMs = phi;
     }
+  }
+
+  if (options?.shiftHalfBeat) {
+    bestPhaseMs = (bestPhaseMs + beatMs * 0.5) % beatMs;
   }
 
   // Generate beat timestamps, micro-aligning each beat up to ±12ms if a crisp drum hit sits right beside it
@@ -638,10 +656,10 @@ export function analyzeAudioAndGenerateCharts(
   activeBarE.sort((a, b) => a - b);
   activeBarD.sort((a, b) => a - b);
   activeBarK.sort((a, b) => a - b);
-  const p45BarEnergy =
-    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.45)] : 0.45;
-  const p68BarEnergy =
-    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.68)] : 0.65;
+  const p38BarEnergy =
+    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.38)] : 0.42;
+  const p65BarEnergy =
+    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.65)] : 0.65;
   const p80BarEnergy =
     activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.8)] : 0.7;
   const p80BarDrum =
@@ -989,10 +1007,10 @@ export function analyzeAudioAndGenerateCharts(
     for (const bun of bundles) {
       const hasEighthHit = (bun.sEighth?.prominence ?? 0) >= 0.62;
       const barE = bun.barEnergy;
-      // Only genuinely soft intros/bridges (<78% median) count as quiet; normal verses stay in clean groove!
-      const isQuietSection = barE < p45BarEnergy * 0.78;
-      const isChorusSection = barE >= p68BarEnergy * 0.96;
-      const secBias = isQuietSection ? 0.16 : isChorusSection ? -0.06 : 0.02;
+      // Percentile split adapts automatically to any song's mastering dynamic range (bottom 38% verse vs top 35% chorus!)
+      const isQuietSection = barE < p38BarEnergy;
+      const isChorusSection = barE >= p65BarEnergy;
+      const secBias = isQuietSection ? 0.16 : isChorusSection ? -0.05 : 0.04;
 
       for (const slot of bun.allSlots) {
         if (!slot) continue;
@@ -1026,8 +1044,8 @@ export function analyzeAudioAndGenerateCharts(
           if (diff === 'normal') {
             keep =
               slot.beatInBar === 0 || slot.beatInBar === 2
-                ? blendedProm >= 0.42 + secBias || slot.drumSalience >= 0.9
-                : !isQuietSection && (blendedProm >= 0.56 + secBias || slot.drumSalience >= 0.98);
+                ? blendedProm >= 0.44 + secBias || slot.drumSalience >= 0.9
+                : !isQuietSection && (blendedProm >= 0.58 + secBias || slot.drumSalience >= 1.0);
           } else if (diff === 'hard') {
             keep = blendedProm >= 0.36 + secBias || slot.drumSalience >= 0.88;
           } else {
@@ -1035,33 +1053,47 @@ export function analyzeAudioAndGenerateCharts(
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
-            // Normal keeps clean main groove + only giant standout chorus vocal syncopations
+            // Normal: pure quarter-beat groove, plus ONLY unmistakable huge vocal hook syncopations
             keep =
               isChorusSection &&
-              flux[slot.frameIdx] >= p99Flux * 0.55 &&
-              slot.rmsRatio >= 0.42 &&
-              blendedProm >= Math.max(p75Prom * 1.15, 1.05);
+              flux[slot.frameIdx] >= p99Flux * 0.6 &&
+              slot.rmsRatio >= 0.46 &&
+              blendedProm >= Math.max(p75Prom * 1.2, 1.15);
           } else if (diff === 'hard') {
-            // Hard skips background bassline 8th blips in verses; unlocks strong vocal/snare 8ths in choruses!
-            const strongHook =
-              slot.prominence >= (isChorusSection ? 0.62 : 0.96) &&
-              (slot.melSalience >= 1.24 || slot.drumSalience >= 1.28);
-            keep = !isQuietSection && (strongHook || (isChorusSection && blendedProm >= 0.78));
+            // Hard: sparse verses (quarter groove + standout hooks), chorus unlocks 8th vocal/snare drive (no bassline treadmill!)
+            if (isChorusSection) {
+              keep =
+                blendedProm >= 0.74 ||
+                (slot.melSalience >= 1.32 && slot.prominence >= 0.58) ||
+                (slot.drumSalience >= 1.35 && slot.prominence >= 0.58);
+            } else {
+              keep =
+                !isQuietSection &&
+                slot.prominence >= 0.96 &&
+                (slot.melSalience >= 1.38 || slot.drumSalience >= 1.42);
+            }
           } else {
-            // Merciless 8ths: strong foreground groove + melodic vocals without quiet-verse treadmill clutter
-            const strong8th =
-              slot.prominence >= (isChorusSection ? 0.48 : 0.78) &&
-              (slot.melSalience >= 1.12 || slot.drumSalience >= 1.16 || blendedProm >= 0.68);
-            keep = !isQuietSection ? strong8th : slot.prominence >= 0.95 && slot.melSalience >= 1.28;
+            // Merciless: tighter syncopations in verse, full 8th chorus drive!
+            if (isChorusSection) {
+              keep =
+                blendedProm >= 0.54 ||
+                (slot.melSalience >= 1.12 && slot.prominence >= 0.46) ||
+                (slot.drumSalience >= 1.16 && slot.prominence >= 0.46);
+            } else {
+              keep =
+                !isQuietSection
+                  ? slot.prominence >= 0.82 && (slot.melSalience >= 1.22 || slot.drumSalience >= 1.24)
+                  : slot.prominence >= 1.02 && slot.melSalience >= 1.32;
+            }
           }
         } else {
-          // 1/16 or triplet bursts (Merciless only): strictly real standout drum fills or fast chorus bursts!
+          // 1/16 or triplet bursts (Merciless only): strictly standout chorus drum fills or fast vocal runs!
           keep =
             (hasEighthHit || slot.subIndex === 3) &&
             isChorusSection &&
-            slot.prominence >= 0.82 &&
-            blendedProm >= 0.78 &&
-            slot.rmsRatio >= 0.32;
+            slot.prominence >= 0.84 &&
+            blendedProm >= 0.8 &&
+            slot.rmsRatio >= 0.34;
         }
 
         if (keep) {
@@ -1163,18 +1195,20 @@ export function analyzeAudioAndGenerateCharts(
           const rawEcho = echoLanes.get(pos)!;
           lane = isTurnaround ? ((3 - rawEcho) as 0 | 1 | 2 | 3) : rawEcho;
         } else if (c.isDownbeat) {
-          // 3. Bar Downbeat outer anchor
+          // 3. Natural ergonomic Downbeat: 0 on even 2-bar phrases, 3 on odd answer phrases
           lane = phraseSide === 0 ? 0 : 3;
           melDir = lane === 0 ? 1 : -1;
+        } else if (c.subIndex === 0) {
+          // 4. Quarter-beat Drum-Kit Ergonomic Flow: 0 -> 2 -> 1 -> 3 (mirror: 3 -> 1 -> 2 -> 0)
+          const grooveSeq: (0 | 1 | 2 | 3)[] =
+            phraseSide === 0 ? [0, 2, 1, 3] : [3, 1, 2, 0];
+          lane = grooveSeq[c.beatInBar % 4];
         } else if (c.role === 'kick') {
-          // Toggle cleanly between left/right pockets (no 0-0-3-1 or X-0-X-0 loop traps!)
-          const wantHand: 0 | 1 = prevHand === 0 ? 1 : 0;
-          lane = wantHand === 0 ? (lastLeftLane === 0 ? 1 : 0) : lastRightLane === 3 ? 2 : 3;
+          lane = prevHand === 0 ? (lastRightLane === 3 ? 2 : 3) : lastLeftLane === 0 ? 1 : 0;
         } else if (c.role === 'snare') {
-          // Snare alternates opposite hand cleanly across inner/outer fingers
           lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
         } else {
-          // 4. Melodic vocal / synth note: smooth 4-lane flow (double-tap ONLY on clear same-pitch vocal repeat!)
+          // 5. Syncopated Melodic vocal / synth note: smooth 4-lane step toward pitch register
           if (targetMelLane > prevLane) {
             melDir = 1;
             lane = Math.min(3, prevLane + 1) as 0 | 1 | 2 | 3;
@@ -1182,7 +1216,6 @@ export function analyzeAudioAndGenerateCharts(
             melDir = -1;
             lane = Math.max(0, prevLane - 1) as 0 | 1 | 2 | 3;
           } else {
-            // Switch hands cleanly toggling 0<->1 / 2<->3 so no lane ever stalls in X-0-X-0
             lane = prevHand === 0 ? (lastRightLane === 2 ? 3 : 2) : lastLeftLane === 1 ? 0 : 1;
           }
         }
