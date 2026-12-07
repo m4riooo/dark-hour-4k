@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 10;
+export const CURRENT_CHART_VERSION = 11;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -106,14 +106,13 @@ interface GridSlot {
 }
 
 /**
- * Auto-Beatmap v10 ("Spectral Tempo Contrast + Groove Consensus + Unified Musical Grammar"):
- * 1. Suppresses bright hi-hat / cymbal wash so snare cracks & vocal/synth attacks stand out cleanly.
- * 2. Replaces brickwall-sensitive RMS tempo contrast with SuperFlux drum/onset contrast across
- *    [x1, x0.5, x2, x4/3, x3/4, x1.5, x2/3] harmonics + K-S-K-S phase verification.
- * 3. Removes Top-K bar truncation that punched random holes in steady choruses; keeps rhythmic integrity intact.
- * 4. Skips SFX/bird intros cleanly and cuts trailing outro silence.
- * 5. Choreographs 4 columns with consistent Drum Kit anchors (Kick=outer, Snare=inner), clean vocal contour,
- *    2-bar hook motif echo, and readable 16th streams/trills.
+ * Auto-Beatmap v11 ("True Adaptive Peak-First Onset Picker + Musical Grammar"):
+ * 1. Runs a dedicated ±23ms Adaptive Peak Picker on Percussive + Harmonic Novelty (requires peaks to
+ *    exceed both local mean ±0.45s and local valley floor — completely stopping metronome treadmills!).
+ * 2. Quantizes ONLY real detected peaks onto the unbiased 4/4 Beat Grid (empty beats & rests stay empty).
+ * 3. Isolates melody pitch to harmonic vocal/lead bands (258–2541 Hz) immune to cymbal/hi-hat shimmer.
+ * 4. Polyrhythm-proof BPM + intro SFX/bird-chirp skip + trailing outro silence cutoff.
+ * 5. Choreographs 4 columns with Drum anchors (Kick=outer, Snare=inner), smooth vocal contours, and motif echoes.
  */
 export function analyzeAudioAndGenerateCharts(
   buffer: AudioBuffer,
@@ -182,10 +181,11 @@ export function analyzeAudioAndGenerateCharts(
       for (let k = kStart; k < kEnd; k++) {
         magSum += Math.hypot(re[k], im[k]);
       }
-      curBands[b] = Math.log1p(24 * (magSum / (kEnd - kStart)));
-      if (b >= 4 && b <= 15) midHarmonic += curBands[b];
+      // Gentle compression (6x instead of 24x) prevents quiet -25dB hi-hat hiss from inflating like loud drums
+      curBands[b] = Math.log1p(6 * (magSum / (kEnd - kStart)));
+      if (b >= 4 && b <= 14) midHarmonic += curBands[b];
     }
-    harmonicSustain[f] = midHarmonic / 12;
+    harmonicSustain[f] = midHarmonic / 11;
 
     if (f >= 3) {
       let kFlux = 0;
@@ -194,44 +194,54 @@ export function analyzeAudioAndGenerateCharts(
       let melWeightedBand = 0;
       let melWeightSum = 0.0001;
       let broadbandActive = 0;
-      let snareRawSum = 0;
+      let snareBodySum = 0;
 
       for (let b = 0; b < NUM_BANDS; b++) {
         if (b <= 2) {
           const diff = curBands[b] - Math.max(hist1[b], hist2[b]);
           if (diff > 0) kFlux += diff;
-        } else if (b <= 16) {
+        } else if (b <= 15) {
           const ref = Math.max(hist1[b - 1], hist1[b], hist1[Math.min(NUM_BANDS - 1, b + 1)]);
           const diff = curBands[b] - ref;
           if (diff > 0) {
-            mFlux += diff;
-            melWeightedBand += ((b - 3) / 13) * diff;
-            melWeightSum += diff;
-            if (diff > 0.13) broadbandActive++;
-            if (b >= 5) snareRawSum += diff;
+            if (b <= 13) mFlux += diff;
+            if (b >= 4 && b <= 13) {
+              melWeightedBand += ((b - 4) / 9) * diff;
+              melWeightSum += diff;
+            }
+            if (diff > 0.14) broadbandActive++;
+            // True snare punch lives in 250–2500 Hz body bands (4..14), not thin high hi-hat fizz!
+            if (b >= 4 && b <= 14) snareBodySum += diff;
           }
         } else {
           const diff = curBands[b] - Math.max(hist1[b - 1], hist1[b]);
           if (diff > 0) {
             sibilantFlux += diff;
-            if (diff > 0.15) broadbandActive++;
+            if (diff > 0.16) broadbandActive++;
           }
         }
       }
 
-      const broadbandFactor = Math.min(1.4, Math.max(0, (broadbandActive - 4) / 5));
-      // Attenuate bright hi-hat / cymbal hiss so continuous 16th hats don't mimic snare/vocal attacks
-      const hiHatDominance = sibilantFlux > mFlux * 0.85 && kFlux < 0.16 ? 0.42 : 1.0;
-      const snFlux = snareRawSum * broadbandFactor * hiHatDominance;
-      const cleanMelFlux = mFlux * (sibilantFlux > mFlux * 1.05 ? 0.58 : 1.0);
-      const coreSupport = kFlux * 2.1 + cleanMelFlux * 1.1;
-      const gatedHigh = coreSupport > 0.55 ? sibilantFlux * 0.08 : 0;
+      // Normalize by band counts so 11 mid bands of quiet white-noise hi-hat NEVER outweigh 3 kick bands!
+      const kNorm = kFlux / 3;
+      const mNorm = mFlux / 11;
+      const snBodyNorm = snareBodySum / 11;
+      const sibNorm = sibilantFlux / 8;
 
-      kickFluxArr[f] = kFlux;
+      const broadbandFactor = Math.min(1.5, Math.max(0, (broadbandActive - 4) / 5));
+      // White-noise hi-hats have flat sibNorm/mNorm >= 0.82 with negligible low kick & low RMS
+      const isThinHiHat = sibNorm > mNorm * 0.82 && kNorm < 0.08 && frameRms[f] < frameRms[Math.max(0, f - 1)] + 0.14;
+      const hiHatDominance = isThinHiHat && snBodyNorm < 0.45 ? 0.16 : 1.0;
+      const snFlux = snBodyNorm * broadbandFactor * hiHatDominance;
+      const cleanMelFlux = mNorm * (sibNorm > mNorm * 0.9 && kNorm < 0.06 ? 0.35 : 1.0);
+      const coreSupport = kNorm * 2.4 + cleanMelFlux * 1.4;
+      const gatedHigh = coreSupport > 0.22 ? sibNorm * 0.06 : 0;
+
+      kickFluxArr[f] = kNorm;
       snareFluxArr[f] = snFlux;
       melFluxArr[f] = cleanMelFlux;
       melPitchArr[f] = melWeightedBand / melWeightSum;
-      rawFlux[f] = kFlux * 2.1 + snFlux * 1.5 + cleanMelFlux * 1.05 + gatedHigh;
+      rawFlux[f] = kNorm * 2.4 + snFlux * 1.8 + cleanMelFlux * 1.5 + gatedHigh;
     }
 
     hist2.set(hist1);
@@ -283,6 +293,14 @@ export function analyzeAudioAndGenerateCharts(
   const sortedFlux = Float32Array.from(flux).sort();
   const p90Flux = Math.max(0.01, sortedFlux[Math.floor(numFrames * 0.9)] || 0.1);
   const p96Flux = Math.max(p90Flux, sortedFlux[Math.floor(numFrames * 0.96)] || p90Flux);
+  const p99Flux = Math.max(p96Flux, sortedFlux[Math.floor(numFrames * 0.988)] || p96Flux);
+  const sortedKick = Float32Array.from(kickFluxArr).sort();
+  const p96Kick = Math.max(0.01, sortedKick[Math.floor(numFrames * 0.97)] || 0.05);
+  const sortedSnare = Float32Array.from(snareFluxArr).sort();
+  const p96Snare = Math.max(0.01, sortedSnare[Math.floor(numFrames * 0.97)] || 0.05);
+  const sortedMel = Float32Array.from(melEnv).sort();
+  const p96Mel = Math.max(0.01, sortedMel[Math.floor(numFrames * 0.96)] || 0.05);
+  const p99Mel = Math.max(p96Mel, sortedMel[Math.floor(numFrames * 0.99)] || p96Mel);
   const sortedRms = Float32Array.from(frameRms).sort();
   const p90Rms = Math.max(0.005, sortedRms[Math.floor(numFrames * 0.9)] || 0.05);
 
@@ -383,21 +401,21 @@ export function analyzeAudioAndGenerateCharts(
           const fHalf = Math.round(((t + bMs * 0.5 - windowCenterOffsetMs) / 1000) * frameRate);
           if (fOn < 3 || fHalf >= numFrames - 3) break;
 
-          const sOn = Math.max(
+          const rawDrumOn = Math.max(
             drumEnv[fOn - 2],
             drumEnv[fOn - 1],
             drumEnv[fOn],
             drumEnv[fOn + 1],
             drumEnv[fOn + 2]
           );
-          const sHalf = Math.max(drumEnv[fHalf - 1], drumEnv[fHalf], drumEnv[fHalf + 1]);
-          const pOn = sOn / p96Flux;
-          const pOff = sHalf / p96Flux;
+          const rmsHere = Math.max(frameRms[fOn], frameRms[fOn + 1]);
+          const rmsWeight = 0.25 + Math.min(1.0, rmsHere / p90Rms);
+          const sOn = rawDrumOn * rmsWeight;
+          const pOn = sOn / p99Flux;
 
           onArr.push(pOn);
           onSum += pOn;
-          offSum += pOff;
-          if (pOn >= 0.18) hitBeats++;
+          if (pOn >= 0.25) hitBeats++;
           const kHit = Math.max(
             kickFluxArr[fOn - 2],
             kickFluxArr[fOn - 1],
@@ -412,14 +430,14 @@ export function analyzeAudioAndGenerateCharts(
         }
         if (cnt < 6) continue;
         onArr.sort((a, b) => a - b);
-        const p25On = onArr[Math.floor(onArr.length * 0.25)];
         const p50On = onArr[Math.floor(onArr.length * 0.5)];
+        const p40On = onArr[Math.floor(onArr.length * 0.4)];
         const hitRate = hitBeats / cnt;
         const kickAlt = Math.abs(kickEven - kickOdd) / Math.max(0.01, kickEven + kickOdd);
         const playability = Math.exp(-0.5 * Math.pow((cand - 118) / 36, 2));
-        // Bottom-quartile drum energy & beat hit rate immediately eliminate 4/3, 3/4, and 2/3 polyrhythms!
-        const netOn = Math.max(0, p50On * 0.45 + p25On * 0.35 + (onSum / cnt) * 0.2 - (offSum / cnt) * 0.14);
-        const linC = netOn * (hitRate * hitRate) * (1 + 0.14 * kickAlt) * (0.78 + 0.22 * playability);
+        // Never subtract offSum (syncopated 3& hits are musical!) — judge solely by quarter-beat hitRate^2 & median drum energy!
+        const netOn = Math.max(0, p50On * 0.55 + p40On * 0.25 + (onSum / cnt) * 0.2);
+        const linC = netOn * (hitRate * hitRate) * (1 + 0.16 * kickAlt) * (0.78 + 0.22 * playability);
         if (linC > bestSubContrast) {
           bestSubContrast = linC;
           bestSubBpm = cand;
@@ -434,7 +452,11 @@ export function analyzeAudioAndGenerateCharts(
   let winnerCoarse = coarseBestBpm;
   let winnerVal = -1;
   for (const m of candMetrics) {
-    const score = (m.comb / maxComb) * 0.45 + (m.linContrast / maxLin) * 0.55;
+    // Polyrhythms (4/3, 3/4, 1.5, 2/3) carry a gentle prior so only a decisive meter contrast wins over 1x comb
+    const ratio = m.cand / Math.max(1, coarseBestBpm);
+    const isOctaveOrBase = Math.abs(ratio - 1) < 0.04 || Math.abs(ratio - 0.5) < 0.04 || Math.abs(ratio - 2) < 0.04;
+    const polyPenalty = isOctaveOrBase ? 1.0 : 0.86;
+    const score = ((m.comb / maxComb) * 0.35 + (m.linContrast / maxLin) * 0.65) * polyPenalty;
     if (score > winnerVal) {
       winnerVal = score;
       winnerCoarse = m.cand;
@@ -617,8 +639,8 @@ export function analyzeAudioAndGenerateCharts(
     activeBarK.length > 0 ? activeBarK[Math.floor(activeBarK.length * 0.8)] : 0.0;
 
   // Detect first bar where real kick/bass groove or main hook engages (ignores high-frequency SFX/bird intros!)
-  const songHasDrums = p80BarDrum > 0.045;
-  const songHasKick = p80BarKick > 0.12;
+  const songHasDrums = p80BarDrum > 0.04;
+  const songHasKick = p80BarKick > 0.03;
   let firstActiveBar = 0;
   const maxIntroScanBar = Math.min(numBars - 1, 20);
   for (let i = 0; i <= maxIntroScanBar; i++) {
@@ -651,7 +673,45 @@ export function analyzeAudioAndGenerateCharts(
     lastActiveBar--;
   }
 
-  // Helper: evaluate genuine transient prominence inside ±radiusMs of a grid slot!
+  // Adaptive Peak-First Novelty Detector (±22ms local max + valley contrast + adaptive mean gate)
+  const peakWinRad = Math.max(3, Math.round(0.02 * frameRate));
+  const peakMeanRad = Math.max(12, Math.round(0.45 * frameRate));
+  const isPeakFrame = new Uint8Array(numFrames);
+  for (let f = peakWinRad + 2; f < numFrames - peakWinRad - 2; f++) {
+    const val = flux[f];
+    if (val < p99Flux * 0.12) continue;
+    let isMax = true;
+    for (let d = 1; d <= peakWinRad; d++) {
+      if (flux[f - d] > val || flux[f + d] >= val) {
+        isMax = false;
+        break;
+      }
+    }
+    const melMax =
+      melEnv[f] >= p96Mel * 0.22 &&
+      melEnv[f] >= melEnv[f - 1] &&
+      melEnv[f] >= melEnv[f + 1] &&
+      melEnv[f] > melEnv[f - 2] &&
+      melEnv[f] > melEnv[f + 2];
+    if (!isMax && !melMax) continue;
+
+    let minNeigh = val;
+    for (let d = 2; d <= 4; d++) {
+      if (flux[f - d] < minNeigh) minNeigh = flux[f - d];
+      if (flux[f + d] < minNeigh) minNeigh = flux[f + d];
+    }
+    const w0 = Math.max(0, f - peakMeanRad);
+    const w1 = Math.min(numFrames, f + peakMeanRad + 1);
+    const meanHere = (prefFlux[w1] - prefFlux[w0]) / (w1 - w0);
+    if (
+      (val >= meanHere * 0.72 && val >= minNeigh * 1.32) ||
+      (melMax && melEnv[f] >= ((prefMel[w1] - prefMel[w0]) / (w1 - w0)) * 1.08)
+    ) {
+      isPeakFrame[f] = 1;
+    }
+  }
+
+  // Helper: evaluate genuine Peak-First transient prominence inside ±radiusMs of a musical slot!
   const localWinRad = Math.max(10, Math.round(frameRate * 0.65));
   const evaluateSlot = (
     slotMs: number,
@@ -668,32 +728,17 @@ export function analyzeAudioAndGenerateCharts(
     const fEnd = Math.min(numFrames - 5, targetF + radF);
     if (fStart >= fEnd) return null;
 
-    // Require genuine local peak (strictly above at least one neighbor) across total, drum, or melodic envelope
+    // Require an actual Adaptive Peak-Picker onset inside [fStart..fEnd] (no blind grid-polling filler!)
     let peakF = -1;
     let peakVal = -1;
     for (let f = fStart; f <= fEnd; f++) {
-      const isTotalPeak =
-        flux[f] >= flux[f - 1] &&
-        flux[f] >= flux[f + 1] &&
-        (flux[f] > flux[f - 1] || flux[f] > flux[f + 1]);
-      const isDrumPeak =
-        drumEnv[f] >= drumEnv[f - 1] &&
-        drumEnv[f] >= drumEnv[f + 1] &&
-        (drumEnv[f] > drumEnv[f - 1] || drumEnv[f] > drumEnv[f + 1]) &&
-        drumEnv[f] > p90Flux * 0.16;
-      const isMelPeak =
-        melEnv[f] >= melEnv[f - 1] &&
-        melEnv[f] >= melEnv[f + 1] &&
-        (melEnv[f] > melEnv[f - 1] || melEnv[f] > melEnv[f + 1]) &&
-        melEnv[f] > p90Flux * 0.14;
-      if ((isTotalPeak || isDrumPeak || isMelPeak) && flux[f] > peakVal) {
+      if (isPeakFrame[f] && flux[f] > peakVal) {
         peakVal = flux[f];
         peakF = f;
       }
     }
 
-    // Never place fast subdivisions (1/8, 1/16, triplet) without an actual transient peak!
-    // On quarter beats (subIndex === 0), allow fallback ONLY on a crisp step-onset above preceding valley.
+    // Fallback ONLY on quarter downbeats if a massive brickwalled step-onset bridged two adjacent frames
     if (peakF < 0) {
       if (subIndex !== 0) return null;
       let maxF = fStart;
@@ -701,16 +746,18 @@ export function analyzeAudioAndGenerateCharts(
         if (flux[f] > flux[maxF]) maxF = f;
       }
       const preMin = Math.min(flux[maxF - 2], flux[maxF - 3], flux[maxF - 4]);
-      if (flux[maxF] < preMin * 1.65 || flux[maxF] < p90Flux * 0.35) return null;
+      if (flux[maxF] < preMin * 1.75 || flux[maxF] < p96Flux * 0.38) return null;
       peakF = maxF;
       peakVal = flux[maxF];
     }
 
     const rmsHere = frameRms[peakF];
     const rmsRatio = rmsHere / p90Rms;
-    // Reject silent rests and flat sustained pads with no real transient attack!
-    if (peakVal < p96Flux * 0.085) return null;
-    if (rmsRatio < 0.09 && peakVal < p96Flux * 0.14) return null;
+    // Reject background hi-hat ticks, silent rests, and flat sustained pads without foreground attack energy!
+    const hasRealAttack = peakVal >= p99Flux * 0.22 || (melEnv[peakF] >= p99Mel * 0.36 && melEnv[peakF] * 1.5 >= p99Flux * 0.2);
+    if (!hasRealAttack) return null;
+    if (subIndex !== 0 && rmsRatio < 0.26) return null;
+    if (rmsRatio < 0.14 && peakVal < p99Flux * 0.3) return null;
 
     // Local mean flux (±0.65s) + Valley floor (±23..70ms) -> true peak prominence!
     const w0 = Math.max(0, peakF - localWinRad);
@@ -749,12 +796,12 @@ export function analyzeAudioAndGenerateCharts(
     const exactPeakMs = ((peakF + delta) / frameRate) * 1000 + windowCenterOffsetMs;
     const snappedMs = Math.round(slotMs * 0.82 + exactPeakMs * 0.18);
 
-    const kVal = Math.max(kickFluxArr[peakF - 1], kickFluxArr[peakF], kickFluxArr[peakF + 1]) * 2.0;
-    const sVal = Math.max(snareFluxArr[peakF - 1], snareFluxArr[peakF], snareFluxArr[peakF + 1]) * 1.45;
-    const mVal = melEnv[peakF];
+    const kNormRole = Math.max(kickFluxArr[peakF - 1], kickFluxArr[peakF], kickFluxArr[peakF + 1]) / p96Kick;
+    const sNormRole = Math.max(snareFluxArr[peakF - 1], snareFluxArr[peakF], snareFluxArr[peakF + 1]) / p96Snare;
+    const mNormRole = Math.max(melEnv[peakF - 1], melEnv[peakF], melEnv[peakF + 1]) / p96Mel;
     let role: OnsetRole = 'melody';
-    if (kVal >= sVal && kVal >= mVal * 0.72 && kVal > 0.2) role = 'kick';
-    else if (sVal >= mVal * 0.75 && sVal > 0.22) role = 'snare';
+    if (kNormRole >= sNormRole * 1.05 && kNormRole >= mNormRole * 0.85 && kNormRole > 0.25) role = 'kick';
+    else if (sNormRole >= mNormRole * 0.88 && sNormRole > 0.28) role = 'snare';
 
     // Smooth 3-frame weighted pitch to avoid per-frame harmonic jitter
     const mw0 = melEnv[peakF - 1] + 0.01;
@@ -962,38 +1009,40 @@ export function analyzeAudioAndGenerateCharts(
           if (diff === 'normal') {
             keep =
               slot.beatInBar === 0 || slot.beatInBar === 2
-                ? blendedProm >= 0.36 + secBias || slot.drumSalience >= 0.85
-                : blendedProm >= 0.56 + secBias || slot.drumSalience >= 0.96;
+                ? blendedProm >= 0.42 + secBias || slot.drumSalience >= 0.9
+                : blendedProm >= 0.56 + secBias || slot.drumSalience >= 0.98;
           } else if (diff === 'hard') {
-            keep = blendedProm >= Math.max(0.32, p50Prom * 0.48) + secBias || slot.drumSalience >= 0.8;
+            keep = blendedProm >= 0.34 + secBias || slot.drumSalience >= 0.82;
           } else {
-            keep = blendedProm >= Math.max(0.25, p50Prom * 0.4) + secBias * 0.7 || slot.drumSalience >= 0.72;
+            keep = blendedProm >= 0.26 + secBias * 0.7 || slot.drumSalience >= 0.74;
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
+            // Allow ONLY unmistakable foreground vocal/lead syncopations (like 3&) in Normal
+            const strongForegroundHook =
+              flux[slot.frameIdx] >= p99Flux * 0.45 &&
+              slot.rmsRatio >= 0.35 &&
+              blendedProm >= 0.9;
             keep =
-              isChorusSection &&
-              blendedProm >= Math.max(p75Prom * 1.15, 0.9) &&
-              (slot.beatInBar === 1 || slot.beatInBar === 3) &&
-              (slot.melSalience >= 1.35 || slot.drumSalience >= 1.35);
+              strongForegroundHook ||
+              (isChorusSection &&
+                blendedProm >= Math.max(p75Prom * 1.1, 0.96) &&
+                (slot.beatInBar === 1 || slot.beatInBar === 3) &&
+                (slot.melSalience >= 1.35 || slot.drumSalience >= 1.35));
           } else if (diff === 'hard') {
             keep =
               !isQuietSection &&
-              (blendedProm >= Math.max(p50Prom * 0.92, 0.52) + secBias ||
-                slot.melSalience >= 1.12 ||
-                slot.drumSalience >= 1.12);
+              (blendedProm >= 0.52 + secBias || slot.melSalience >= 1.08 || slot.drumSalience >= 1.08);
           } else {
             keep =
-              blendedProm >= Math.max(p50Prom * 0.7, 0.4) + secBias * 0.7 ||
-              slot.melSalience >= 0.92 ||
-              slot.drumSalience >= 0.92;
+              blendedProm >= 0.4 + secBias * 0.7 || slot.melSalience >= 0.88 || slot.drumSalience >= 0.88;
           }
         } else {
           // 1/16 or triplet burst (Merciless only): crisp standout fills or chorus momentum
           keep =
             (hasEighthHit || slot.subIndex === 3) &&
-            blendedProm >= Math.max(p50Prom * 1.12, 0.64) + secBias &&
-            slot.rmsRatio >= 0.28;
+            blendedProm >= (isQuietSection ? 0.82 : 0.48) &&
+            slot.rmsRatio >= 0.24;
         }
 
         if (keep) {
@@ -1179,10 +1228,12 @@ export function analyzeAudioAndGenerateCharts(
       // Crisp 2-hand Chord only on genuine heavy chorus downbeats/backbeats (not random spam)
       const bigChorusHit =
         c.subIndex === 0 &&
-        c.barEnergy >= 0.64 &&
-        (diff === 'merciless' ? c.isDownbeat || c.role === 'snare' : c.isDownbeat) &&
-        c.salience >= (diff === 'hard' ? 1.52 : 1.3) &&
-        c.rmsRatio >= 0.52;
+        c.barEnergy >= p80BarEnergy * 0.85 &&
+        (diff === 'merciless'
+          ? c.isDownbeat || c.beatInBar === 1 || c.beatInBar === 3
+          : c.isDownbeat) &&
+        c.prominence >= (diff === 'hard' ? 0.95 : 0.72) &&
+        c.rmsRatio >= 0.45;
 
         if (diff !== 'normal' && bigChorusHit && dtPrev >= 230 && dtNext >= 220) {
           const partnerMap: Record<0 | 1 | 2 | 3, 0 | 1 | 2 | 3> = { 0: 3, 1: 2, 2: 1, 3: 0 };
