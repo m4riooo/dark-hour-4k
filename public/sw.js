@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dark-hour-4k-v4';
+const CACHE_NAME = 'dark-hour-4k-v5';
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (event) => {
