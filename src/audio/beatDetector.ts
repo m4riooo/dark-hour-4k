@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 14;
+export const CURRENT_CHART_VERSION = 15;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -160,6 +160,8 @@ export function analyzeAudioAndGenerateCharts(
   const melPitchArr = new Float32Array(numFrames);
   const frameRms = new Float32Array(numFrames);
   const harmonicSustain = new Float32Array(numFrames);
+  const lowMidEnergy = new Float32Array(numFrames);
+  const highWhistleEnergy = new Float32Array(numFrames);
 
   const re = new Float32Array(FFT_SIZE);
   const im = new Float32Array(FFT_SIZE);
@@ -181,6 +183,8 @@ export function analyzeAudioAndGenerateCharts(
     fft512InPlace(re, im);
 
     let midHarmonic = 0;
+    let lowMidSum = 0;
+    let highWhistleSum = 0;
     for (let b = 0; b < NUM_BANDS; b++) {
       const [kStart, kEnd] = BAND_EDGES[b];
       let magSum = 0;
@@ -190,8 +194,12 @@ export function analyzeAudioAndGenerateCharts(
       // Gentle compression (6x instead of 24x) prevents quiet -25dB hi-hat hiss from inflating like loud drums
       curBands[b] = Math.log1p(6 * (magSum / (kEnd - kStart)));
       if (b >= 4 && b <= 14) midHarmonic += curBands[b];
+      if (b >= 1 && b <= 10) lowMidSum += curBands[b];
+      if (b >= 15 && b <= 22) highWhistleSum += curBands[b];
     }
     harmonicSustain[f] = midHarmonic / 11;
+    lowMidEnergy[f] = lowMidSum / 10;
+    highWhistleEnergy[f] = highWhistleSum / 8;
 
     if (f >= 3) {
       let kFlux = 0;
@@ -286,17 +294,24 @@ export function analyzeAudioAndGenerateCharts(
   }
   const previewStartSec = Math.max(0, Math.round((bestPrevFrame / frameRate) * 10) / 10);
 
-  // Prefix sums for fast local mean & RMS stats
+  // Prefix sums for fast local mean, RMS, and timbre normalization
   const prefFlux = new Float64Array(numFrames + 1);
   const prefDrum = new Float64Array(numFrames + 1);
   const prefMel = new Float64Array(numFrames + 1);
+  const prefRms = new Float64Array(numFrames + 1);
+  const prefLowMid = new Float64Array(numFrames + 1);
+  const prefHigh = new Float64Array(numFrames + 1);
   for (let f = 0; f < numFrames; f++) {
     prefFlux[f + 1] = prefFlux[f] + flux[f];
     prefDrum[f + 1] = prefDrum[f] + drumEnv[f];
     prefMel[f + 1] = prefMel[f] + melEnv[f];
+    prefRms[f + 1] = prefRms[f] + frameRms[f];
+    prefLowMid[f + 1] = prefLowMid[f] + lowMidEnergy[f];
+    prefHigh[f + 1] = prefHigh[f] + highWhistleEnergy[f];
   }
 
   const sortedFlux = Float32Array.from(flux).sort();
+  const p72Flux = Math.max(0.005, sortedFlux[Math.floor(numFrames * 0.72)] || 0.05);
   const p90Flux = Math.max(0.01, sortedFlux[Math.floor(numFrames * 0.9)] || 0.1);
   const p96Flux = Math.max(p90Flux, sortedFlux[Math.floor(numFrames * 0.96)] || p90Flux);
   const p99Flux = Math.max(p96Flux, sortedFlux[Math.floor(numFrames * 0.988)] || p96Flux);
@@ -305,28 +320,50 @@ export function analyzeAudioAndGenerateCharts(
   const sortedSnare = Float32Array.from(snareFluxArr).sort();
   const p96Snare = Math.max(0.01, sortedSnare[Math.floor(numFrames * 0.97)] || 0.05);
   const sortedMel = Float32Array.from(melEnv).sort();
+  const p72Mel = Math.max(0.004, sortedMel[Math.floor(numFrames * 0.72)] || 0.02);
   const p96Mel = Math.max(0.01, sortedMel[Math.floor(numFrames * 0.96)] || 0.05);
   const p99Mel = Math.max(p96Mel, sortedMel[Math.floor(numFrames * 0.99)] || p96Mel);
   const sortedRms = Float32Array.from(frameRms).sort();
+  const p72Rms = Math.max(0.005, sortedRms[Math.floor(numFrames * 0.72)] || 0.04);
   const p90Rms = Math.max(0.005, sortedRms[Math.floor(numFrames * 0.9)] || 0.05);
+  const silenceFloor = Math.max(0.004, p90Rms * 0.048);
 
-  // 4. Precise Continuous Tempo Estimation (82–176 BPM -> 0.05 BPM refinement!)
-  // Uses full-envelope autocorrelation on ~86 Hz drum+flux signal up to 3.0s lag (supports slow & mid-tempo grooves!)
+  // Bounded 3.6s RMS-based AGC (max 3.2x boost): lifts soft guitar/piano intros & dynamic verses cleanly WITHOUT inflating quiet breaks/hi-hats!
+  const normRad = Math.max(24, Math.round(frameRate * 1.8));
+  const refGainFloor = Math.max(silenceFloor * 1.5, p72Rms * 0.85);
+  const fluxScale = Math.max(0.005, p90Flux * 0.36);
+  const melScale = Math.max(0.004, p96Mel * 0.28);
+  const normFlux = new Float32Array(numFrames);
+  const normDrum = new Float32Array(numFrames);
+  const normMel = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const rmsHere = Math.max(frameRms[f], frameRms[Math.max(0, f - 1)]);
+    if (rmsHere < silenceFloor) continue;
+    const w0 = Math.max(0, f - normRad);
+    const w1 = Math.min(numFrames, f + normRad + 1);
+    const locRms = (prefRms[w1] - prefRms[w0]) / (w1 - w0);
+    const agcGain = Math.min(3.2, Math.max(0.75, Math.pow(refGainFloor / Math.max(silenceFloor * 1.35, locRms), 0.75)));
+    normFlux[f] = (flux[f] * agcGain) / fluxScale;
+    normDrum[f] = (drumEnv[f] * agcGain) / fluxScale;
+    normMel[f] = (melEnv[f] * agcGain) / melScale;
+  }
+
+  // 4. Full-Range Continuous Tempo Estimation (64–176 BPM -> 0.02 BPM + DP Beat Tracker!)
+  // Uses drum-prioritized bounded-AGC onset signal for Comb + DP so quantized drums never slip to 2/3 polyrhythms
   const ds = 2;
   const oLen = Math.floor(numFrames / ds);
   const oRate = frameRate / ds; // ~86.13 Hz
   const oSignal = new Float32Array(oLen);
-  let maxSig = 0.0001;
+  const oCombSignal = new Float32Array(oLen);
   for (let i = 0; i < oLen; i++) {
     const f = i * ds;
-    const v = drumEnv[f] * 1.4 + flux[f] * 0.5;
-    oSignal[i] = v;
-    if (v > maxSig) maxSig = v;
+    oSignal[i] = Math.min(4.0, normDrum[f] * 0.65 + normMel[f] * 0.25 + normFlux[f] * 0.1);
+    const cRaw = Math.min(4.0, normDrum[f] * 0.82 + normFlux[f] * 0.18);
+    oCombSignal[i] = cRaw > 0.35 ? Math.pow(cRaw, 1.35) : 0;
   }
-  for (let i = 0; i < oLen; i++) oSignal[i] /= maxSig;
 
-  const acStart = Math.min(oLen - 1, Math.floor(oRate * 2));
-  const acEnd = Math.min(oLen, Math.floor(oRate * 110));
+  const acStart = Math.min(oLen - 1, Math.floor(oRate * 0.5));
+  const acEnd = Math.min(oLen, Math.floor(oRate * 235));
 
   const scoreBpmComb = (bpmCand: number): number => {
     const beatFrames = (60 / bpmCand) * oRate;
@@ -338,112 +375,173 @@ export function analyzeAudioAndGenerateCharts(
 
     let c1 = 0, c2 = 0, c4 = 0, cH = 0;
     const end = acEnd - l4;
-    for (let i = acStart; i < end; i++) {
-      const v = oSignal[i];
-      if (v < 0.04) continue;
-      c1 += v * oSignal[i + l1];
-      c2 += v * oSignal[i + l2];
-      c4 += v * oSignal[i + l4];
-      cH += v * oSignal[i + lHalf];
+    let cnt = 0;
+    const step = end - acStart > 8000 ? 2 : 1;
+    for (let i = acStart; i < end; i += step) {
+      const v = oCombSignal[i];
+      cnt++;
+      if (v <= 0) continue;
+      c1 += v * oCombSignal[i + l1];
+      c2 += v * oCombSignal[i + l2];
+      c4 += v * oCombSignal[i + l4];
+      cH += v * oCombSignal[i + lHalf];
     }
 
-    const combNorm = Math.max(1, end - acStart);
-    // Penalize off-1.5x polyrhythms gently via perceptual tempo preference centered around 120 BPM
-    const prior = Math.exp(-0.5 * Math.pow((bpmCand - 122) / 44, 2));
-    return ((c1 * 1.15 + c2 * 0.85 + c4 * 0.65 + cH * 0.35) / combNorm) * (0.76 + 0.24 * prior);
+    const combNorm = Math.max(1, cnt);
+    const prior = Math.exp(-0.5 * Math.pow((bpmCand - 120) / 42, 2));
+    // Emphasize c1 (1-beat lag) over c4 (4-beat lag) & penalize half-time double-peaks gently
+    return ((c1 * 1.45 + c2 * 0.72 + c4 * 0.38 + cH * 0.16) / combNorm) * (0.72 + 0.28 * prior);
   };
 
-  let coarseBestBpm = 124;
+  const combGrid: { bpm: number; sc: number }[] = [];
+  let coarseBestBpm = 120;
   let coarseBestScore = -1;
-  for (let b = 82; b <= 176; b += 0.5) {
+  for (let b = 64; b <= 176; b += 0.5) {
     const sc = scoreBpmComb(b);
+    combGrid.push({ bpm: b, sc });
     if (sc > coarseBestScore) {
       coarseBestScore = sc;
       coarseBestBpm = b;
     }
   }
 
-  // Harmonic & 4/4 Meter Disambiguation: check x1, x0.5, x2, x4/3, x3/4 via real On-Beat vs Off-Beat contrast!
-  // Eliminates 3/4 polyrhythm traps (e.g. locking 96.5 instead of 129 BPM, or 84 instead of 112 BPM)!
-  const rawCands = [
-    coarseBestBpm,
-    coarseBestBpm * 0.5,
-    coarseBestBpm * 2,
-    (coarseBestBpm * 4) / 3,
-    (coarseBestBpm * 3) / 4,
-    coarseBestBpm * 1.5,
-    (coarseBestBpm * 2) / 3,
-  ];
-  const octaveCandidates: number[] = [];
-  for (const c of rawCands) {
-    if (c >= 82 && c <= 176 && !octaveCandidates.some((x) => Math.abs(x - c) < 1.5)) {
-      octaveCandidates.push(c);
+  // Collect top distinct comb peaks + harmonic/polyrhythm relatives in [66..176] so 2/3 traps cannot hide the true BPM!
+  combGrid.sort((a, b) => b.sc - a.sc);
+  const peakSeeds: number[] = [];
+  for (const g of combGrid) {
+    if (!peakSeeds.some((p) => Math.abs(p - g.bpm) < 6)) {
+      peakSeeds.push(g.bpm);
+      if (peakSeeds.length >= 3) break;
     }
   }
-  if (octaveCandidates.length === 0) octaveCandidates.push(coarseBestBpm);
 
-  const meterStartMs = Math.min(18000, buffer.duration * 250);
-  const meterEndMs = Math.min(buffer.duration * 1000 - 2000, meterStartMs + 16000);
+  const octaveCandidates: number[] = [];
+  for (const seed of peakSeeds) {
+    const rels = [seed, seed * 0.5, seed * 2, (seed * 4) / 3, (seed * 3) / 4, seed * 1.5, (seed * 2) / 3];
+    for (const c of rels) {
+      if (c >= 66 && c <= 176 && !octaveCandidates.some((x) => Math.abs(x - c) < 1.5)) {
+        octaveCandidates.push(c);
+      }
+    }
+  }
+  if (octaveCandidates.length === 0) octaveCandidates.push(Math.min(176, Math.max(66, coarseBestBpm)));
+
+  // Pick up to 3 high-drum/active 14s segments across the song so late-entering drums still disambiguate meter cleanly
+  const meterWindows: [number, number][] = [];
+  const chunkDurMs = 14000;
+  const totalDurMs = buffer.duration * 1000;
+  const chunkScores: { startMs: number; score: number }[] = [];
+  for (let sMs = 4000; sMs < totalDurMs - chunkDurMs - 1000; sMs += chunkDurMs) {
+    const f0 = Math.floor((sMs / 1000) * frameRate);
+    const f1 = Math.min(numFrames, Math.floor(((sMs + chunkDurMs) / 1000) * frameRate));
+    if (f1 > f0 + 10) {
+      const mDrum = (prefDrum[f1] - prefDrum[f0]) / (f1 - f0);
+      const mLow = (prefLowMid[f1] - prefLowMid[f0]) / (f1 - f0);
+      chunkScores.push({ startMs: sMs, score: mDrum * 2.5 + mLow * 0.6 });
+    }
+  }
+  chunkScores.sort((a, b) => b.score - a.score);
+  for (const ch of chunkScores.slice(0, 3)) {
+    meterWindows.push([ch.startMs, ch.startMs + chunkDurMs]);
+  }
+  if (meterWindows.length === 0) {
+    const ms0 = Math.min(10000, totalDurMs * 0.15);
+    meterWindows.push([ms0, Math.min(totalDurMs - 800, ms0 + 14000)]);
+  }
+
   const candMetrics: { cand: number; comb: number; linContrast: number }[] = [];
   for (const baseCand of octaveCandidates) {
     let bestSubBpm = baseCand;
     let bestSubContrast = -1e9;
-    // Test ±0.35 BPM micro-steps over a tight 16s window using clean Kick+Snare (immune to 16th hi-hats!)
     for (let db = -0.35; db <= 0.36; db += 0.35) {
       const cand = baseCand + db;
       const bMs = 60000 / cand;
       for (let p = 0; p < 16; p++) {
         const phi = (p / 16) * bMs;
-        const onArr: number[] = [];
+        const evenArr: number[] = [];
+        const oddArr: number[] = [];
+        const halfArr: number[] = [];
         let onSum = 0;
-        let offSum = 0;
         let hitBeats = 0;
         let kickEven = 0;
         let kickOdd = 0;
         let cnt = 0;
         let beatIdx = 0;
-        for (let t = meterStartMs + phi; t < meterEndMs; t += bMs) {
-          const fOn = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
-          const fHalf = Math.round(((t + bMs * 0.5 - windowCenterOffsetMs) / 1000) * frameRate);
-          if (fOn < 3 || fHalf >= numFrames - 3) break;
+        const allOn: number[] = [];
+        const refStartMs = meterWindows[0][0];
+        for (const [wStart, wEnd] of meterWindows) {
+          const stepsToStart = Math.max(0, Math.ceil((wStart - refStartMs) / bMs));
+          for (let t = refStartMs + stepsToStart * bMs + phi; t < wEnd; t += bMs) {
+            const fOn = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
+            const fHalf = Math.round(((t + bMs * 0.5 - windowCenterOffsetMs) / 1000) * frameRate);
+            if (fOn < 3 || fHalf >= numFrames - 3) break;
 
-          const rawDrumOn = Math.max(
-            drumEnv[fOn - 2],
-            drumEnv[fOn - 1],
-            drumEnv[fOn],
-            drumEnv[fOn + 1],
-            drumEnv[fOn + 2]
-          );
-          const rmsHere = Math.max(frameRms[fOn], frameRms[fOn + 1]);
-          const rmsWeight = 0.25 + Math.min(1.0, rmsHere / p90Rms);
-          const sOn = rawDrumOn * rmsWeight;
-          const pOn = sOn / p99Flux;
+            // Use drum-focused metric (Kick+Snare) with light melody support for drumless sections
+            const dOn = Math.max(
+              normDrum[fOn - 2],
+              normDrum[fOn - 1],
+              normDrum[fOn],
+              normDrum[fOn + 1],
+              normDrum[fOn + 2]
+            );
+            const mOn = Math.max(normMel[fOn - 1], normMel[fOn], normMel[fOn + 1]) * 0.35;
+            const nOn = Math.max(dOn, mOn);
+            const nHalf = Math.max(
+              normDrum[fHalf - 1],
+              normDrum[fHalf],
+              normDrum[fHalf + 1]
+            );
 
-          onArr.push(pOn);
-          onSum += pOn;
-          if (pOn >= 0.25) hitBeats++;
-          const kHit = Math.max(
-            kickFluxArr[fOn - 2],
-            kickFluxArr[fOn - 1],
-            kickFluxArr[fOn],
-            kickFluxArr[fOn + 1],
-            kickFluxArr[fOn + 2]
-          );
-          if (beatIdx % 2 === 0) kickEven += kHit;
-          else kickOdd += kHit;
-          cnt++;
-          beatIdx++;
+            allOn.push(nOn);
+            if (beatIdx % 2 === 0) evenArr.push(dOn);
+            else oddArr.push(dOn);
+            halfArr.push(nHalf);
+            onSum += nOn;
+            if (nOn >= 0.72) hitBeats++;
+            const kHit = Math.max(
+              kickFluxArr[fOn - 2],
+              kickFluxArr[fOn - 1],
+              kickFluxArr[fOn],
+              kickFluxArr[fOn + 1],
+              kickFluxArr[fOn + 2]
+            );
+            if (beatIdx % 2 === 0) kickEven += kHit;
+            else kickOdd += kHit;
+            cnt++;
+            beatIdx++;
+          }
         }
-        if (cnt < 6) continue;
-        onArr.sort((a, b) => a - b);
-        const p50On = onArr[Math.floor(onArr.length * 0.5)];
-        const p40On = onArr[Math.floor(onArr.length * 0.4)];
+        if (cnt < 6 || evenArr.length < 2 || oddArr.length < 2) continue;
+        allOn.sort((a, b) => a - b);
+        evenArr.sort((a, b) => a - b);
+        oddArr.sort((a, b) => a - b);
+        halfArr.sort((a, b) => a - b);
+        const p25On = allOn[Math.floor(allOn.length * 0.25)];
+        const evenMed = evenArr[Math.floor(evenArr.length * 0.5)];
+        const oddMed = oddArr[Math.floor(oddArr.length * 0.5)];
+        const halfMed = halfArr[Math.floor(halfArr.length * 0.5)];
+        const minSide = Math.min(evenMed, oddMed);
+        const maxSide = Math.max(0.05, Math.max(evenMed, oddMed));
+        const onMed = (evenMed + oddMed) * 0.5;
+        // Double-time traps leave weak side < 0.45 * strong side; normal Kick-vs-Snare (0.5..0.95) passes unscathed!
+        const minSideRatio = Math.min(1, (minSide / maxSide) / 0.52);
+        // True 4/4 beats hit consistently across >=75% of beats; 4/3 or 2/3 polyrhythms fail p25On!
+        const p25Consistency = Math.min(1, p25On / Math.max(0.15, onMed));
+        // Half-time traps put full snares right on the +1/2 off-beat (`halfMed >= 0.76 * onMed`)!
+        const halfBeatRatio = halfMed / Math.max(0.05, onMed);
+        const halfPenalty = halfBeatRatio > 0.76 ? Math.max(0.42, 1 - (halfBeatRatio - 0.76) * 1.45) : 1.0;
         const hitRate = hitBeats / cnt;
         const kickAlt = Math.abs(kickEven - kickOdd) / Math.max(0.01, kickEven + kickOdd);
-        const playability = Math.exp(-0.5 * Math.pow((cand - 118) / 36, 2));
-        // Never subtract offSum (syncopated 3& hits are musical!) — judge solely by quarter-beat hitRate^2 & median drum energy!
-        const netOn = Math.max(0, p50On * 0.55 + p40On * 0.25 + (onSum / cnt) * 0.2);
-        const linC = netOn * (hitRate * hitRate) * (1 + 0.16 * kickAlt) * (0.78 + 0.22 * playability);
+        const playability = Math.exp(-0.5 * Math.pow((cand - 113) / 40, 2));
+        const netOn = Math.max(0, onMed * 0.55 + p25On * 0.25 + (onSum / cnt) * 0.2);
+        const linC =
+          netOn *
+          (hitRate * hitRate) *
+          (0.4 + 0.6 * minSideRatio) *
+          (0.35 + 0.65 * p25Consistency) *
+          (1 + 0.14 * kickAlt) *
+          (0.74 + 0.26 * playability) *
+          halfPenalty;
         if (linC > bestSubContrast) {
           bestSubContrast = linC;
           bestSubBpm = cand;
@@ -461,11 +559,7 @@ export function analyzeAudioAndGenerateCharts(
     winnerCoarse = options.forcedBpm;
   } else {
     for (const m of candMetrics) {
-      // Polyrhythms (4/3, 3/4, 1.5, 2/3) carry a gentle prior so only a decisive meter contrast wins over 1x comb
-      const ratio = m.cand / Math.max(1, coarseBestBpm);
-      const isOctaveOrBase = Math.abs(ratio - 1) < 0.04 || Math.abs(ratio - 0.5) < 0.04 || Math.abs(ratio - 2) < 0.04;
-      const polyPenalty = isOctaveOrBase ? 1.0 : 0.86;
-      const score = ((m.comb / maxComb) * 0.35 + (m.linContrast / maxLin) * 0.65) * polyPenalty;
+      const score = (m.comb / maxComb) * 0.34 + (m.linContrast / maxLin) * 0.66;
       if (score > winnerVal) {
         winnerVal = score;
         winnerCoarse = m.cand;
@@ -473,12 +567,12 @@ export function analyzeAudioAndGenerateCharts(
     }
   }
 
-  // Fine 0.05 BPM search + 0.02 BPM micro-pass using UNBIASED mean beat alignment (prevents +0.4 BPM drift!)
+  // Fine 0.05 BPM search + 0.02 BPM micro-pass using locally-normalized beat signal
   let exactBpm = winnerCoarse;
   let bestPhaseMs = 0;
   let fineBestScore = -1;
-  const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 160000);
-  const searchMinBpm = options?.forcedBpm ? Math.max(50, winnerCoarse - 0.3) : Math.max(80, winnerCoarse - 1.2);
+  const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 180000);
+  const searchMinBpm = options?.forcedBpm ? Math.max(50, winnerCoarse - 0.3) : Math.max(62, winnerCoarse - 1.2);
   const searchMaxBpm = options?.forcedBpm ? Math.min(240, winnerCoarse + 0.3) : Math.min(180, winnerCoarse + 1.2);
 
   for (let b = searchMinBpm; b <= searchMaxBpm; b += 0.05) {
@@ -490,9 +584,9 @@ export function analyzeAudioAndGenerateCharts(
       for (let t = phi; t < maxTrackMs; t += bMs) {
         const f = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
         if (f >= 2 && f < numFrames - 2) {
-          const dPeak = Math.max(drumEnv[f - 1], drumEnv[f], drumEnv[f + 1]);
-          const fPeak = Math.max(flux[f - 1], flux[f], flux[f + 1]);
-          sc += dPeak * 1.45 + fPeak * 0.4;
+          const dPeak = Math.max(normDrum[f - 1], normDrum[f], normDrum[f + 1]);
+          const mPeak = Math.max(normMel[f - 1], normMel[f], normMel[f + 1]);
+          sc += dPeak * 0.72 + mPeak * 0.28;
           count++;
         }
       }
@@ -505,12 +599,12 @@ export function analyzeAudioAndGenerateCharts(
     }
   }
 
-  // Stage-2 micro refinement at 0.02 BPM across up to 240s (eliminates late-song sync drift on 3-4 min tracks!)
+  // Stage-2 micro refinement at 0.02 BPM
   const fullTrackMs = Math.min(buffer.duration * 1000 - 600, 240000);
   const stage1Bpm = options?.forcedBpm ? options.forcedBpm : exactBpm;
   const stage1Phase = bestPhaseMs;
   let stage2Best = -1;
-  const s2Start = options?.forcedBpm ? stage1Bpm : Math.max(80, stage1Bpm - 0.14);
+  const s2Start = options?.forcedBpm ? stage1Bpm : Math.max(62, stage1Bpm - 0.14);
   const s2End = options?.forcedBpm ? stage1Bpm : Math.min(180, stage1Bpm + 0.14);
   for (let b = s2Start; b <= s2End + 0.001; b += 0.02) {
     const bMs = 60000 / b;
@@ -521,9 +615,9 @@ export function analyzeAudioAndGenerateCharts(
       for (let t = phi; t < fullTrackMs; t += bMs) {
         const f = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
         if (f >= 2 && f < numFrames - 2) {
-          const dPeak = Math.max(drumEnv[f - 1], drumEnv[f], drumEnv[f + 1]);
-          const fPeak = Math.max(flux[f - 1], flux[f], flux[f + 1]);
-          sc += dPeak * 1.45 + fPeak * 0.4;
+          const dPeak = Math.max(normDrum[f - 1], normDrum[f], normDrum[f + 1]);
+          const mPeak = Math.max(normMel[f - 1], normMel[f], normMel[f + 1]);
+          sc += dPeak * 0.72 + mPeak * 0.28;
           count++;
         }
       }
@@ -536,54 +630,173 @@ export function analyzeAudioAndGenerateCharts(
     }
   }
 
-  // Final micro-phase refinement (60 steps) at exact winning BPM
   const estimatedBpm = Math.round(exactBpm * 10) / 10;
   const beatMs = 60000 / exactBpm;
   const songDurMs = buffer.duration * 1000;
 
-  let bestFinePhaseScore = -1;
-  const phaseStartRefine = Math.max(0, bestPhaseMs - beatMs / 16);
-  const phaseEndRefine = bestPhaseMs + beatMs / 16;
-  for (let p = 0; p <= 20; p++) {
-    const phi = ((phaseStartRefine + ((phaseEndRefine - phaseStartRefine) * p) / 20) + beatMs) % beatMs;
-    let sc = 0;
-    for (let t = phi; t < songDurMs - 600; t += beatMs) {
-      const f = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
-      if (f >= 2 && f < numFrames - 2) {
-        const dPeak = Math.max(drumEnv[f - 1], drumEnv[f], drumEnv[f + 1]);
-        const fPeak = Math.max(flux[f - 1], flux[f], flux[f + 1]);
-        sc += dPeak * 1.45 + fPeak * 0.4;
+  // Dynamic Programming Beat Tracker (Ellis 2007) across the full normalized envelope!
+  // Automatically locks rigidly on DAW-quantized tracks while smoothly riding live human tempo drift!
+  const periodO = (60 / exactBpm) * oRate;
+  const minDO = Math.max(6, Math.round(periodO * 0.85));
+  const maxDO = Math.min(oLen - 1, Math.round(periodO * 1.16));
+  const dpScore = new Float64Array(oLen);
+  const backPtr = new Int32Array(oLen);
+  backPtr.fill(-1);
+  const dpStiffness = options?.forcedBpm ? 240 : 175;
+  const dCosts = new Float64Array(maxDO + 1);
+  for (let d = minDO; d <= maxDO; d++) {
+    const lr = Math.log(d / periodO);
+    dCosts[d] = dpStiffness * lr * lr;
+  }
+
+  for (let i = 0; i < oLen; i++) {
+    const act = oSignal[i];
+    if (i < minDO) {
+      dpScore[i] = act;
+      continue;
+    }
+    let bestPrevScore = -1e12;
+    let bestPrevIdx = -1;
+    const dEnd = Math.min(maxDO, i);
+    for (let d = minDO; d <= dEnd; d++) {
+      const prevIdx = i - d;
+      const sc = dpScore[prevIdx] - dCosts[d];
+      if (sc > bestPrevScore) {
+        bestPrevScore = sc;
+        bestPrevIdx = prevIdx;
       }
     }
-    if (sc > bestFinePhaseScore) {
-      bestFinePhaseScore = sc;
-      bestPhaseMs = phi;
+    dpScore[i] = act + Math.max(0, bestPrevScore);
+    backPtr[i] = bestPrevIdx;
+  }
+
+  // Find final beat inside last 1.8 beats of active audio
+  let endSearchF = oLen - 1;
+  while (endSearchF > maxDO && frameRms[endSearchF * ds] < silenceFloor) {
+    endSearchF--;
+  }
+  const endWinStart = Math.max(0, endSearchF - Math.round(periodO * 1.8));
+  let bestEndIdx = endSearchF;
+  let bestEndVal = -1e12;
+  for (let i = endWinStart; i <= endSearchF; i++) {
+    if (dpScore[i] > bestEndVal) {
+      bestEndVal = dpScore[i];
+      bestEndIdx = i;
     }
   }
 
-  if (options?.shiftHalfBeat) {
-    bestPhaseMs = (bestPhaseMs + beatMs * 0.5) % beatMs;
+  const dpFramesO: number[] = [];
+  let curO = bestEndIdx;
+  while (curO >= 0) {
+    dpFramesO.push(curO);
+    curO = backPtr[curO];
   }
+  dpFramesO.reverse();
 
-  // Generate beat timestamps, micro-aligning each beat up to ±12ms if a crisp drum hit sits right beside it
-  const beatGridMs: number[] = [];
-  const microRadF = Math.max(1, Math.round(0.012 * frameRate));
-  for (let t = bestPhaseMs; t < songDurMs - 600; t += beatMs) {
-    if (t < 400) continue;
-    const baseF = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
-    let bestF = baseF;
-    let bestD = -1;
-    for (let f = Math.max(2, baseF - microRadF); f <= Math.min(numFrames - 3, baseF + microRadF); f++) {
-      if (drumEnv[f] > bestD) {
-        bestD = drumEnv[f];
-        bestF = f;
+  // Extend backwards cleanly to catch opening beats (e.g. clean guitar pluck at ~250ms)
+  while (dpFramesO.length > 0 && dpFramesO[0] > minDO) {
+    const head = dpFramesO[0];
+    let bestPrev = -1;
+    let bestVal = -1e12;
+    for (let d = minDO; d <= Math.min(maxDO, head); d++) {
+      const pIdx = head - d;
+      const val = oSignal[pIdx] - dCosts[d];
+      if (val > bestVal) {
+        bestVal = val;
+        bestPrev = pIdx;
       }
     }
-    const alignedMs =
-      bestD > p90Flux * 0.35
-        ? ((bestF / frameRate) * 1000 + windowCenterOffsetMs) * 0.2 + t * 0.8
-        : t;
-    beatGridMs.push(alignedMs);
+    if (bestPrev < 0 || ((bestPrev * ds) / frameRate) * 1000 + windowCenterOffsetMs < 130) break;
+    dpFramesO.unshift(bestPrev);
+  }
+
+  // Measure whether track is strictly click-quantized vs live expressive tempo
+  const intervalErrs: number[] = [];
+  for (let i = 1; i < dpFramesO.length; i++) {
+    const spanMs = ((dpFramesO[i] - dpFramesO[i - 1]) * ds / frameRate) * 1000;
+    intervalErrs.push(Math.abs(spanMs - beatMs));
+  }
+  intervalErrs.sort((a, b) => a - b);
+  const medianBeatErrMs = intervalErrs.length > 4 ? intervalErrs[Math.floor(intervalErrs.length * 0.5)] : 25;
+  const isStrictQuantized = medianBeatErrMs <= 9.5;
+
+  // Build final beatGridMs (high-precision fixed grid if quantized, or DP-refined local grid if live!)
+  let beatGridMs: number[] = [];
+  if (isStrictQuantized) {
+    // Polish exact constant phase against normalized envelope across full song
+    let bestFinePhaseScore = -1;
+    const phaseStartRefine = Math.max(0, bestPhaseMs - beatMs / 12);
+    const phaseEndRefine = bestPhaseMs + beatMs / 12;
+    for (let p = 0; p <= 24; p++) {
+      const phi = ((phaseStartRefine + ((phaseEndRefine - phaseStartRefine) * p) / 24) + beatMs) % beatMs;
+      let sc = 0;
+      for (let t = phi; t < songDurMs - 500; t += beatMs) {
+        const f = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
+        if (f >= 2 && f < numFrames - 2) {
+          sc += Math.max(normDrum[f - 1], normDrum[f], normDrum[f + 1]) * 0.72 +
+                Math.max(normMel[f - 1], normMel[f], normMel[f + 1]) * 0.28;
+        }
+      }
+      if (sc > bestFinePhaseScore) {
+        bestFinePhaseScore = sc;
+        bestPhaseMs = phi;
+      }
+    }
+    const microRadF = Math.max(1, Math.round(0.014 * frameRate));
+    for (let t = bestPhaseMs; t < songDurMs - 450; t += beatMs) {
+      if (t < 150) continue;
+      const baseF = Math.round(((t - windowCenterOffsetMs) / 1000) * frameRate);
+      let bestF = baseF;
+      let bestD = -1;
+      for (let f = Math.max(2, baseF - microRadF); f <= Math.min(numFrames - 3, baseF + microRadF); f++) {
+        if (normFlux[f] > bestD) {
+          bestD = normFlux[f];
+          bestF = f;
+        }
+      }
+      const alignedMs =
+        bestD >= 1.15 ? ((bestF / frameRate) * 1000 + windowCenterOffsetMs) * 0.35 + t * 0.65 : t;
+      beatGridMs.push(alignedMs);
+    }
+  } else {
+    const refineRadF = Math.max(2, Math.round(0.022 * frameRate));
+    for (let k = 0; k < dpFramesO.length; k++) {
+      const baseF = dpFramesO[k] * ds;
+      const baseMs = (baseF / frameRate) * 1000 + windowCenterOffsetMs;
+      if (baseMs < 150 || baseMs > songDurMs - 450) continue;
+      let bestF = baseF;
+      let bestV = -1;
+      for (let f = Math.max(2, baseF - refineRadF); f <= Math.min(numFrames - 3, baseF + refineRadF); f++) {
+        const sc = normDrum[f] * 0.65 + normMel[f] * 0.25 + normFlux[f] * 0.1;
+        if (sc > bestV) {
+          bestV = sc;
+          bestF = f;
+        }
+      }
+      let msHere = baseMs;
+      if (bestV >= 1.05) {
+        const l = flux[bestF - 1];
+        const m = flux[bestF];
+        const r = flux[bestF + 1];
+        const den = l - 2 * m + r;
+        const delta = Math.abs(den) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (l - r)) / den)) : 0;
+        const pkMs = ((bestF + delta) / frameRate) * 1000 + windowCenterOffsetMs;
+        msHere = Math.round(pkMs * 0.65 + baseMs * 0.35);
+      } else {
+        msHere = Math.round(baseMs);
+      }
+      if (beatGridMs.length === 0 || msHere - beatGridMs[beatGridMs.length - 1] >= beatMs * 0.65) {
+        beatGridMs.push(msHere);
+      }
+    }
+  }
+
+  if (options?.shiftHalfBeat && beatGridMs.length >= 2) {
+    const shifted: number[] = [];
+    for (let i = 0; i < beatGridMs.length - 1; i++) {
+      shifted.push(Math.round((beatGridMs[i] + beatGridMs[i + 1]) * 0.5));
+    }
+    beatGridMs = shifted;
   }
 
   // Identify 4/4 Bar Downbeat Phase (Kick on 0 & 2, Snare on 1 & 3)
@@ -600,12 +813,15 @@ export function analyzeAudioAndGenerateCharts(
     if (downbeatPhaseScores[p] > downbeatPhaseScores[barPhase]) barPhase = p;
   }
 
-  // Measure 4-beat bar energy, vocal/melody, drum & low-kick curve (distinguishes Intro, Verse, Chorus & Outro!)
+  // Measure 4-beat bar energy, vocal/melody, drum, RMS & low-mid timbre (distinguishes bird chirps vs real guitar/piano intros & outro fadeouts!)
   const numBars = Math.max(2, Math.ceil((beatGridMs.length + 4) / 4) + 2);
   const barEnergyArr = new Float32Array(numBars);
   const barDrumArr = new Float32Array(numBars);
   const barKickArr = new Float32Array(numBars);
   const barMelArr = new Float32Array(numBars);
+  const barRmsArr = new Float32Array(numBars);
+  const barLowMidArr = new Float32Array(numBars);
+  const barSibRatioArr = new Float32Array(numBars);
   const barCounts = new Uint16Array(numBars);
   for (let b = 0; b < beatGridMs.length; b++) {
     const barIdx = Math.max(0, Math.min(numBars - 1, Math.floor((b - barPhase) / 4) + 1));
@@ -615,39 +831,57 @@ export function analyzeAudioAndGenerateCharts(
     );
     const f1 = Math.min(numFrames, f0 + Math.max(4, Math.round((beatMs / 1000) * frameRate)));
     let rmsSqSum = 0;
+    let rmsLinSum = 0;
     let drumSum = 0;
     let melSum = 0;
+    let lowMidSum = 0;
+    let highSum = 0;
     let maxKickInBeat = 0;
     let maxFl = 0;
     for (let f = f0; f < f1; f++) {
       const rNorm = frameRms[f] / p90Rms;
       rmsSqSum += rNorm * rNorm;
+      rmsLinSum += frameRms[f];
       drumSum += drumEnv[f] / p96Flux;
-      melSum += melEnv[f] / p96Mel;
+      melSum += normMel[f];
+      lowMidSum += lowMidEnergy[f];
+      highSum += highWhistleEnergy[f];
       if (kickFluxArr[f] > maxKickInBeat) maxKickInBeat = kickFluxArr[f];
       if (flux[f] > maxFl) maxFl = flux[f] / p90Flux;
     }
     const lenF = Math.max(1, f1 - f0);
     const meanPower = Math.min(1.5, rmsSqSum / lenF);
-    const meanMel = Math.min(1.5, melSum / lenF);
-    barEnergyArr[barIdx] += meanPower * 0.55 + meanMel * 0.3 + Math.min(1.4, maxFl) * 0.15;
+    const meanMel = Math.min(1.8, (melSum / lenF) * 0.65);
+    const avgLowMid = lowMidSum / lenF;
+    const avgHigh = highSum / lenF;
+    barEnergyArr[barIdx] += meanPower * 0.55 + meanMel * 0.25 + Math.min(1.4, maxFl) * 0.2;
     barDrumArr[barIdx] += drumSum / lenF;
     barMelArr[barIdx] += meanMel;
+    barRmsArr[barIdx] += rmsLinSum / lenF;
+    barLowMidArr[barIdx] += avgLowMid;
+    barSibRatioArr[barIdx] += avgHigh / Math.max(0.01, avgLowMid);
     if (maxKickInBeat > barKickArr[barIdx]) barKickArr[barIdx] = maxKickInBeat;
     barCounts[barIdx]++;
   }
   const activeBarE: number[] = [];
   const activeBarD: number[] = [];
   const activeBarK: number[] = [];
+  const activeBarRms: number[] = [];
+  const activeBarLowMid: number[] = [];
   for (let i = 0; i < numBars; i++) {
     if (barCounts[i] > 0) {
       barEnergyArr[i] /= barCounts[i];
       barDrumArr[i] /= barCounts[i];
       barMelArr[i] /= barCounts[i];
-      if (barEnergyArr[i] > 0.08) {
+      barRmsArr[i] /= barCounts[i];
+      barLowMidArr[i] /= barCounts[i];
+      barSibRatioArr[i] /= barCounts[i];
+      if (barRmsArr[i] >= silenceFloor) {
         activeBarE.push(barEnergyArr[i]);
         activeBarD.push(barDrumArr[i]);
         activeBarK.push(barKickArr[i]);
+        activeBarRms.push(barRmsArr[i]);
+        activeBarLowMid.push(barLowMidArr[i]);
       }
     } else {
       barEnergyArr[i] = 0.5;
@@ -656,6 +890,8 @@ export function analyzeAudioAndGenerateCharts(
   activeBarE.sort((a, b) => a - b);
   activeBarD.sort((a, b) => a - b);
   activeBarK.sort((a, b) => a - b);
+  activeBarRms.sort((a, b) => a - b);
+  activeBarLowMid.sort((a, b) => a - b);
   const p38BarEnergy =
     activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.38)] : 0.42;
   const p65BarEnergy =
@@ -666,35 +902,34 @@ export function analyzeAudioAndGenerateCharts(
     activeBarD.length > 0 ? activeBarD[Math.floor(activeBarD.length * 0.8)] : 0.0;
   const p80BarKick =
     activeBarK.length > 0 ? activeBarK[Math.floor(activeBarK.length * 0.8)] : 0.0;
+  const p80BarRms =
+    activeBarRms.length > 0 ? activeBarRms[Math.floor(activeBarRms.length * 0.8)] : p90Rms;
+  const p80LowMid =
+    activeBarLowMid.length > 0 ? activeBarLowMid[Math.floor(activeBarLowMid.length * 0.8)] : 0.1;
 
-  // Detect first bar where real kick/bass groove or main hook engages (ignores high-frequency SFX/bird intros without skipping soft drum verses!)
+  // Detect first bar with genuine musical content (skips bird-chirp SFX / ambient noise, NEVER skips real guitar/piano/vocal intros!)
   const songHasDrums = p80BarDrum > 0.04;
-  const songHasKick = p80BarKick > 0.03;
   let firstActiveBar = 0;
   const maxIntroScanBar = Math.min(numBars - 1, 9);
   for (let i = 0; i <= maxIntroScanBar; i++) {
     if (barCounts[i] === 0) continue;
-    const kickOk = !songHasKick || barKickArr[i] >= p80BarKick * 0.2;
-    const drumEngaged =
-      songHasDrums &&
-      kickOk &&
-      barDrumArr[i] >= p80BarDrum * 0.2 &&
-      barEnergyArr[i] >= p80BarEnergy * 0.22;
-    const hookEngaged = !songHasDrums
-      ? barEnergyArr[i] >= p80BarEnergy * 0.35
-      : kickOk && barEnergyArr[i] >= p80BarEnergy * 0.65 && barDrumArr[i] >= p80BarDrum * 0.14;
-    if (drumEngaged || hookEngaged) {
+    const isAudible = barRmsArr[i] >= silenceFloor * 1.35;
+    if (!isAudible) continue;
+    const hasDrumPulse = songHasDrums && barDrumArr[i] >= p80BarDrum * 0.16 && barEnergyArr[i] >= p80BarEnergy * 0.16;
+    const hasTonalMusic = barLowMidArr[i] >= p80LowMid * 0.16 && barSibRatioArr[i] <= 2.0 && barMelArr[i] >= 0.14;
+    if (hasDrumPulse || hasTonalMusic || !songHasDrums) {
       firstActiveBar = i;
       break;
     }
   }
 
-  // Detect last bar before trailing outro silence / fadeout
+  // Detect last bar before trailing outro silence / fadeout (strictly checks RMS so quiet fadeout tails never spawn notes!)
   let lastActiveBar = numBars - 1;
   while (lastActiveBar > firstActiveBar) {
     if (
       barCounts[lastActiveBar] > 0 &&
-      (barEnergyArr[lastActiveBar] >= p80BarEnergy * 0.25 ||
+      barRmsArr[lastActiveBar] >= Math.max(silenceFloor * 2.0, p80BarRms * 0.16) &&
+      (barEnergyArr[lastActiveBar] >= p80BarEnergy * 0.22 ||
         (songHasDrums && barDrumArr[lastActiveBar] >= p80BarDrum * 0.2))
     ) {
       break;
@@ -702,13 +937,13 @@ export function analyzeAudioAndGenerateCharts(
     lastActiveBar--;
   }
 
-  // Adaptive Peak-First Novelty Detector (±22ms local max + valley contrast + adaptive mean gate)
+  // Adaptive Bounded-AGC Peak-First Novelty Detector (±20ms local max + valley contrast)
   const peakWinRad = Math.max(3, Math.round(0.02 * frameRate));
   const peakMeanRad = Math.max(12, Math.round(0.45 * frameRate));
   const isPeakFrame = new Uint8Array(numFrames);
   for (let f = peakWinRad + 2; f < numFrames - peakWinRad - 2; f++) {
     const val = flux[f];
-    if (val < p99Flux * 0.06) continue;
+    if (normFlux[f] < 0.36 && normMel[f] < 0.48) continue;
     let isMax = true;
     for (let d = 1; d <= peakWinRad; d++) {
       if (flux[f - d] > val || flux[f + d] >= val) {
@@ -717,7 +952,7 @@ export function analyzeAudioAndGenerateCharts(
       }
     }
     const melMax =
-      melEnv[f] >= p96Mel * 0.14 &&
+      normMel[f] >= 0.48 &&
       melEnv[f] >= melEnv[f - 1] &&
       melEnv[f] >= melEnv[f + 1] &&
       melEnv[f] > melEnv[f - 2] &&
@@ -733,14 +968,14 @@ export function analyzeAudioAndGenerateCharts(
     const w1 = Math.min(numFrames, f + peakMeanRad + 1);
     const meanHere = (prefFlux[w1] - prefFlux[w0]) / (w1 - w0);
     if (
-      (val >= meanHere * 0.84 && val >= minNeigh * 1.32) ||
+      (val >= meanHere * 0.85 && val >= minNeigh * 1.28) ||
       (melMax && melEnv[f] >= ((prefMel[w1] - prefMel[w0]) / (w1 - w0)) * 1.15)
     ) {
       isPeakFrame[f] = 1;
     }
   }
 
-  // Helper: evaluate genuine Peak-First transient prominence inside ±radiusMs of a musical slot!
+  // Helper: evaluate genuine Peak-First prominence inside ±radiusMs of a tracked slot!
   const localWinRad = Math.max(10, Math.round(frameRate * 0.65));
   const evaluateSlot = (
     slotMs: number,
@@ -749,7 +984,7 @@ export function analyzeAudioAndGenerateCharts(
     beatInBar: number,
     barIndex: number
   ): GridSlot | null => {
-    if (slotMs < 750 || slotMs > songDurMs - 750) return null;
+    if (slotMs < 150 || slotMs > songDurMs - 450) return null;
 
     const targetF = Math.round(((slotMs - windowCenterOffsetMs) / 1000) * frameRate);
     const radF = Math.max(2, Math.round((radiusMs / 1000) * frameRate));
@@ -757,33 +992,35 @@ export function analyzeAudioAndGenerateCharts(
     const fEnd = Math.min(numFrames - 5, targetF + radF);
     if (fStart >= fEnd) return null;
 
-    // Require an actual Adaptive Peak-Picker onset inside [fStart..fEnd] (no blind grid-polling filler!)
     let peakF = -1;
-    let peakVal = -1;
+    let peakScore = -1;
     for (let f = fStart; f <= fEnd; f++) {
-      if (isPeakFrame[f] && flux[f] > peakVal) {
-        peakVal = flux[f];
-        peakF = f;
+      if (isPeakFrame[f]) {
+        const sc = normFlux[f] * 0.72 + normMel[f] * 0.28;
+        if (sc > peakScore) {
+          peakScore = sc;
+          peakF = f;
+        }
       }
     }
 
-    // Fallback ONLY on quarter downbeats if a massive brickwalled step-onset bridged two adjacent frames
     if (peakF < 0) {
       if (subIndex !== 0) return null;
       let maxF = fStart;
       for (let f = fStart + 1; f <= fEnd; f++) {
-        if (flux[f] > flux[maxF]) maxF = f;
+        if (normFlux[f] > normFlux[maxF]) maxF = f;
       }
       const preMin = Math.min(flux[maxF - 2], flux[maxF - 3], flux[maxF - 4]);
-      if (flux[maxF] < preMin * 1.75 || flux[maxF] < p96Flux * 0.38) return null;
+      if (frameRms[maxF] < silenceFloor || flux[maxF] < preMin * 1.7 || normFlux[maxF] < 0.72) return null;
       peakF = maxF;
-      peakVal = flux[maxF];
     }
 
+    const peakVal = flux[peakF];
     const rmsHere = frameRms[peakF];
+    if (rmsHere < silenceFloor) return null;
     const rmsRatio = rmsHere / p90Rms;
 
-    // Local mean flux (±0.65s) + Valley floor (±23..70ms) -> adaptive attack gate (recognizes soft verses AND loud choruses!)
+    // Bounded AGC-adjusted local flux gate (strong enough to filter break pads & Beat-3 hi-hat fuzz while rescuing soft intros!)
     const w0 = Math.max(0, peakF - localWinRad);
     const w1 = Math.min(numFrames, peakF + localWinRad + 1);
     const cnt = w1 - w0;
@@ -791,15 +1028,21 @@ export function analyzeAudioAndGenerateCharts(
     const localMeanDrum = (prefDrum[w1] - prefDrum[w0]) / cnt;
     const localMeanMel = (prefMel[w1] - prefMel[w0]) / cnt;
 
+    const locRms36 =
+      (prefRms[Math.min(numFrames, peakF + normRad)] - prefRms[Math.max(0, peakF - normRad)]) /
+      Math.max(1, Math.min(numFrames, peakF + normRad) - Math.max(0, peakF - normRad));
+    const agc = Math.min(3.2, Math.max(0.75, Math.pow(refGainFloor / Math.max(silenceFloor * 1.35, locRms36), 0.75)));
+    const scaledPeak = peakVal * agc;
+    const scaledMean = localMeanFlux * agc;
     const adaptiveGate = Math.max(
-      p99Flux * 0.09,
-      Math.min(p99Flux * 0.22, localMeanFlux * 1.35 + p99Flux * 0.05)
+      p99Flux * 0.085,
+      Math.min(p99Flux * 0.22, scaledMean * 1.32 + p99Flux * 0.045)
     );
     const hasRealAttack =
-      peakVal >= adaptiveGate || (melEnv[peakF] >= p99Mel * 0.28 && melEnv[peakF] * 1.5 >= adaptiveGate);
+      scaledPeak >= adaptiveGate ||
+      (melEnv[peakF] * agc >= p99Mel * 0.26 && melEnv[peakF] * agc * 1.5 >= adaptiveGate);
     if (!hasRealAttack) return null;
-    if (subIndex !== 0 && rmsRatio < 0.25 && peakVal < p99Flux * 0.28) return null;
-    if (rmsRatio < 0.1 && peakVal < p99Flux * 0.26) return null;
+    if (subIndex !== 0 && rmsHere * agc < p90Rms * 0.24 && scaledPeak < p99Flux * 0.28) return null;
 
     let preValley = peakVal;
     let postValley = peakVal;
@@ -810,25 +1053,26 @@ export function analyzeAudioAndGenerateCharts(
     const localMin = (preValley + postValley) * 0.5;
     const rawProminence = Math.max(0, peakVal - localMin * 0.7);
     const prominence =
-      rawProminence / Math.max(p90Flux * 0.14, localMeanFlux * 0.78 + p90Flux * 0.08);
+      (rawProminence * agc) / Math.max(p90Flux * 0.14, scaledMean * 0.78 + p90Flux * 0.08);
 
     const energySalience =
-      peakVal / Math.max(p90Flux * 0.18, localMeanFlux * 0.88 + p90Flux * 0.1);
+      scaledPeak / Math.max(p90Flux * 0.18, scaledMean * 0.88 + p90Flux * 0.1);
     const salience = prominence * 0.78 + energySalience * 0.34;
 
-    const dPeak = Math.max(drumEnv[peakF - 1], drumEnv[peakF], drumEnv[peakF + 1]);
-    const mPeak = Math.max(melEnv[peakF - 1], melEnv[peakF], melEnv[peakF + 1]);
-    const drumSalience = dPeak / Math.max(p90Flux * 0.14, localMeanDrum * 0.85 + p90Flux * 0.08);
-    const melSalience = mPeak / Math.max(p90Flux * 0.1, localMeanMel * 0.85 + p90Flux * 0.06);
+    const dPeak = Math.max(drumEnv[peakF - 1], drumEnv[peakF], drumEnv[peakF + 1]) * agc;
+    const mPeak = Math.max(melEnv[peakF - 1], melEnv[peakF], melEnv[peakF + 1]) * agc;
+    const drumSalience = dPeak / Math.max(p90Flux * 0.14, localMeanDrum * agc * 0.85 + p90Flux * 0.08);
+    const melSalience = mPeak / Math.max(p90Flux * 0.1, localMeanMel * agc * 0.85 + p90Flux * 0.06);
 
-    // Lock strongly to musical grid (82% grid + 18% onset peak) so 8th/16th spacing stays crisp!
     const left = flux[peakF - 1];
     const right = flux[peakF + 1];
     const denom = left - 2 * peakVal + right;
     const delta =
       Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (left - right)) / denom)) : 0;
     const exactPeakMs = ((peakF + delta) / frameRate) * 1000 + windowCenterOffsetMs;
-    const snappedMs = Math.round(slotMs * 0.82 + exactPeakMs * 0.18);
+    const peakWeight = isStrictQuantized ? 0.3 : 0.6;
+    const rawSnap = Math.round(slotMs * (1 - peakWeight) + exactPeakMs * peakWeight);
+    const snappedMs = Math.max(slotMs - radiusMs, Math.min(slotMs + radiusMs, rawSnap));
 
     const kNormRole = Math.max(kickFluxArr[peakF - 1], kickFluxArr[peakF], kickFluxArr[peakF + 1]) / p96Kick;
     const sNormRole = Math.max(snareFluxArr[peakF - 1], snareFluxArr[peakF], snareFluxArr[peakF + 1]) / p96Snare;
@@ -908,18 +1152,21 @@ export function analyzeAudioAndGenerateCharts(
       const b0 = beatGridMs[b];
       const b1 = beatGridMs[b + 1];
       const span = b1 - b0;
-      if (span < 220 || span > 900) continue;
+      if (span < 200 || span > 1200) continue;
 
       const beatInBar = (b - barPhase + 4000) % 4;
       const barIndex = Math.max(0, Math.min(numBars - 1, Math.floor((b - barPhase) / 4) + 1));
       if (barIndex < firstActiveBar || barIndex > lastActiveBar) continue;
 
-      const sQuarter = evaluateSlot(b0, 24, 0, beatInBar, barIndex);
-      const sEighth = evaluateSlot(b0 + span * 0.5, 20, 2, beatInBar, barIndex);
-      const s16a = diff === 'merciless' ? evaluateSlot(b0 + span * 0.25, 14, 1, beatInBar, barIndex) : null;
-      const s16b = diff === 'merciless' ? evaluateSlot(b0 + span * 0.75, 14, 3, beatInBar, barIndex) : null;
-      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, 14, 4, beatInBar, barIndex) : null;
-      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, 14, 5, beatInBar, barIndex) : null;
+      const qRad = Math.min(38, Math.round(span * 0.14));
+      const eRad = Math.min(28, Math.round(span * 0.12));
+      const sRad = Math.min(18, Math.round(span * 0.08));
+      const sQuarter = evaluateSlot(b0, qRad, 0, beatInBar, barIndex);
+      const sEighth = evaluateSlot(b0 + span * 0.5, eRad, 2, beatInBar, barIndex);
+      const s16a = diff === 'merciless' ? evaluateSlot(b0 + span * 0.25, sRad, 1, beatInBar, barIndex) : null;
+      const s16b = diff === 'merciless' ? evaluateSlot(b0 + span * 0.75, sRad, 3, beatInBar, barIndex) : null;
+      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, sRad, 4, beatInBar, barIndex) : null;
+      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, sRad, 5, beatInBar, barIndex) : null;
 
       const straightScore = (s16a?.prominence ?? 0) + (s16b?.prominence ?? 0);
       const tripletScore = (sTripA?.prominence ?? 0) + (sTripB?.prominence ?? 0);
@@ -993,16 +1240,15 @@ export function analyzeAudioAndGenerateCharts(
       }
     }
 
-    // Consistent 4-bar groove acceptance WITHOUT Top-K truncation (keeps repeating beats unbroken!)
+    // Consistent 4-bar groove acceptance starting cleanly from firstActiveBar (supports melodic intros without skipping!)
     const chosen: GridSlot[] = [];
-    let grooveEntered = firstActiveBar === 0 && !songHasDrums;
     const minGapMs =
       diff === 'normal'
-        ? Math.max(240, beatMs * 0.45)
+        ? Math.max(240, beatMs * 0.42)
         : diff === 'hard'
-        ? Math.max(150, beatMs * 0.28)
-        : Math.max(115, beatMs * 0.22);
-    let lastTimeMs = 600;
+        ? Math.max(145, beatMs * 0.25)
+        : Math.max(105, beatMs * 0.17);
+    let lastTimeMs = 0;
 
     for (const bun of bundles) {
       const hasEighthHit = (bun.sEighth?.prominence ?? 0) >= 0.62;
@@ -1010,23 +1256,12 @@ export function analyzeAudioAndGenerateCharts(
       // Percentile split adapts automatically to any song's mastering dynamic range (bottom 38% verse vs top 35% chorus!)
       const isQuietSection = barE < p38BarEnergy;
       const isChorusSection = barE >= p65BarEnergy;
-      const secBias = isQuietSection ? 0.16 : isChorusSection ? -0.05 : 0.04;
+      const secBias = isQuietSection ? 0.08 : isChorusSection ? -0.05 : 0.03;
 
       for (const slot of bun.allSlots) {
         if (!slot) continue;
         if (slot.timeMs - lastTimeMs < minGapMs) continue;
-        if (slot.timeMs > songDurMs - 4000 && slot.rmsRatio < 0.22 && slot.drumSalience < 0.7) continue;
-
-        if (!grooveEntered) {
-          if (
-            (!songHasKick || slot.role === 'kick' || kickFluxArr[slot.frameIdx] > p80BarKick * 0.28) &&
-            (slot.drumSalience >= 0.72 || (slot.prominence >= 0.6 && slot.rmsRatio >= 0.34))
-          ) {
-            grooveEntered = true;
-          } else {
-            continue;
-          }
-        }
+        if (slot.timeMs > songDurMs - 7000 && frameRms[slot.frameIdx] < Math.max(silenceFloor * 2.0, p90Rms * 0.18)) continue;
 
         // Prevent lonely orphaned 16th notes without an anchoring quarter/8th neighbor
         if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth)) continue;
@@ -1044,56 +1279,55 @@ export function analyzeAudioAndGenerateCharts(
           if (diff === 'normal') {
             keep =
               slot.beatInBar === 0 || slot.beatInBar === 2
-                ? blendedProm >= 0.44 + secBias || slot.drumSalience >= 0.9
-                : !isQuietSection && (blendedProm >= 0.58 + secBias || slot.drumSalience >= 1.0);
+                ? blendedProm >= 0.4 + secBias || slot.drumSalience >= 0.84 || slot.melSalience >= 0.96
+                : blendedProm >= (isQuietSection ? 0.56 : 0.48) || slot.drumSalience >= 0.92;
           } else if (diff === 'hard') {
-            keep = blendedProm >= 0.36 + secBias || slot.drumSalience >= 0.88;
+            keep = blendedProm >= 0.34 + secBias || slot.drumSalience >= 0.84 || slot.melSalience >= 0.92;
           } else {
-            keep = blendedProm >= 0.3 + secBias * 0.7 || slot.drumSalience >= 0.8;
+            keep = blendedProm >= 0.28 + secBias * 0.6 || slot.drumSalience >= 0.78 || slot.melSalience >= 0.86;
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
-            // Normal: pure quarter-beat groove, plus ONLY unmistakable huge vocal hook syncopations
+            // Normal: pure quarter-beat groove, plus ONLY unmistakable huge chorus hook syncopations
             keep =
               isChorusSection &&
-              flux[slot.frameIdx] >= p99Flux * 0.6 &&
-              slot.rmsRatio >= 0.46 &&
-              blendedProm >= Math.max(p75Prom * 1.2, 1.15);
+              normFlux[slot.frameIdx] >= 1.85 &&
+              slot.rmsRatio >= 0.42 &&
+              blendedProm >= Math.max(p75Prom * 1.15, 1.1);
           } else if (diff === 'hard') {
-            // Hard: sparse verses (quarter groove + standout hooks), chorus unlocks 8th vocal/snare drive (no bassline treadmill!)
+            // Hard: sparse verses (quarter groove + clear melodic arpeggio/vocal hooks), chorus unlocks 8th drive
             if (isChorusSection) {
               keep =
-                blendedProm >= 0.74 ||
-                (slot.melSalience >= 1.32 && slot.prominence >= 0.58) ||
-                (slot.drumSalience >= 1.35 && slot.prominence >= 0.58);
+                blendedProm >= 0.7 ||
+                (slot.melSalience >= 1.24 && slot.prominence >= 0.56) ||
+                (slot.drumSalience >= 1.28 && slot.prominence >= 0.56);
             } else {
               keep =
-                !isQuietSection &&
-                slot.prominence >= 0.96 &&
-                (slot.melSalience >= 1.38 || slot.drumSalience >= 1.42);
+                slot.prominence >= (isQuietSection ? 0.88 : 0.84) &&
+                (slot.melSalience >= 1.24 || slot.drumSalience >= 1.3);
             }
           } else {
-            // Merciless: tighter syncopations in verse, full 8th chorus drive!
+            // Merciless: tight melodic/drum syncopations in verses & soft riffs, full 8th chorus drive!
             if (isChorusSection) {
               keep =
-                blendedProm >= 0.54 ||
-                (slot.melSalience >= 1.12 && slot.prominence >= 0.46) ||
-                (slot.drumSalience >= 1.16 && slot.prominence >= 0.46);
+                blendedProm >= 0.52 ||
+                (slot.melSalience >= 1.08 && slot.prominence >= 0.44) ||
+                (slot.drumSalience >= 1.12 && slot.prominence >= 0.44);
             } else {
               keep =
                 !isQuietSection
-                  ? slot.prominence >= 0.82 && (slot.melSalience >= 1.22 || slot.drumSalience >= 1.24)
-                  : slot.prominence >= 1.02 && slot.melSalience >= 1.32;
+                  ? slot.prominence >= 0.76 && (slot.melSalience >= 1.14 || slot.drumSalience >= 1.18)
+                  : slot.prominence >= 0.84 && (slot.melSalience >= 1.22 || slot.drumSalience >= 1.26);
             }
           }
         } else {
-          // 1/16 or triplet bursts (Merciless only): strictly standout chorus drum fills or fast vocal runs!
+          // 1/16 or triplet bursts (Merciless only): strictly standout chorus drum fills or fast vocal/guitar runs!
           keep =
             (hasEighthHit || slot.subIndex === 3) &&
             isChorusSection &&
-            slot.prominence >= 0.84 &&
-            blendedProm >= 0.8 &&
-            slot.rmsRatio >= 0.34;
+            slot.prominence >= 0.78 &&
+            blendedProm >= 0.74 &&
+            slot.rmsRatio >= 0.3;
         }
 
         if (keep) {
