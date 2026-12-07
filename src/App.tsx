@@ -403,10 +403,32 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleStartBattle = () => {
+  const handleStartBattle = async () => {
     audioEngine.unlockOnUserGesture();
     audioEngine.stopSong();
     setPreviewPlayingId(null);
+
+    if (selectedSong.isCustom && selectedSong.chartVersion !== CURRENT_CHART_VERSION) {
+      setImportingStatus(`Sincronizando "${selectedSong.title}" para Auto-Beatmap v${CURRENT_CHART_VERSION}...`);
+      try {
+        const decoded = await audioEngine.prepareSongBuffer(selectedSong);
+        const analyzed = analyzeAudioAndGenerateCharts(decoded, selectedSong.id);
+        const upgraded: SongTrack = {
+          ...selectedSong,
+          bpm: analyzed.bpm,
+          previewStartSec: analyzed.previewStartSec,
+          chartVersion: CURRENT_CHART_VERSION,
+          charts: analyzed.charts,
+        };
+        setSongs((prev) => prev.map((s) => (s.id === upgraded.id ? upgraded : s)));
+        await updateCustomSongTrack(upgraded);
+      } catch (err) {
+        console.error('Falha ao atualizar beatmap antes da partida:', err);
+      } finally {
+        setImportingStatus(null);
+      }
+    }
+
     audioEngine.playUiConfirm();
     setScreen('play');
   };
@@ -477,7 +499,7 @@ export const App: React.FC = () => {
 
           <header className="hub-topbar">
             <div className="brand-block">
-              <span className="brand-badge">MIDNIGHT // TARTARUS 4K</span>
+              <span className="brand-badge">MIDNIGHT // TARTARUS 4K • AUTO v{CURRENT_CHART_VERSION}</span>
               <h1 className="brand-title">
                 DARK HOUR <span>4K BEAT</span>
               </h1>

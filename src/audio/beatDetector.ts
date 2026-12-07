@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 15;
+export const CURRENT_CHART_VERSION = 16;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -642,7 +642,7 @@ export function analyzeAudioAndGenerateCharts(
   const dpScore = new Float64Array(oLen);
   const backPtr = new Int32Array(oLen);
   backPtr.fill(-1);
-  const dpStiffness = options?.forcedBpm ? 240 : 175;
+  const dpStiffness = options?.forcedBpm ? 300 : 255;
   const dCosts = new Float64Array(maxDO + 1);
   for (let d = minDO; d <= maxDO; d++) {
     const lr = Math.log(d / periodO);
@@ -788,6 +788,19 @@ export function analyzeAudioAndGenerateCharts(
       if (beatGridMs.length === 0 || msHere - beatGridMs[beatGridMs.length - 1] >= beatMs * 0.65) {
         beatGridMs.push(msHere);
       }
+    }
+    // 2-pass Laplacian smoothing on non-quantized DP beat intervals: preserves gradual live tempo drift while eliminating 1-beat ±25ms wobble!
+    for (let pass = 0; pass < 2; pass++) {
+      const nextGrid = beatGridMs.slice();
+      for (let i = 1; i < beatGridMs.length - 1; i++) {
+        const dPrev = beatGridMs[i] - beatGridMs[i - 1];
+        const dNext = beatGridMs[i + 1] - beatGridMs[i];
+        if (dPrev <= beatMs * 1.35 && dNext <= beatMs * 1.35) {
+          const mid = (beatGridMs[i - 1] + beatGridMs[i + 1]) * 0.5;
+          nextGrid[i] = Math.round(beatGridMs[i] * 0.52 + mid * 0.48);
+        }
+      }
+      beatGridMs = nextGrid;
     }
   }
 
@@ -1295,7 +1308,7 @@ export function analyzeAudioAndGenerateCharts(
               slot.rmsRatio >= 0.42 &&
               blendedProm >= Math.max(p75Prom * 1.15, 1.1);
           } else if (diff === 'hard') {
-            // Hard: sparse verses (quarter groove + clear melodic arpeggio/vocal hooks), chorus unlocks 8th drive
+            // Hard: sparse verses (quarter groove + clear melodic/snare 8ths), chorus unlocks full 8th drive
             if (isChorusSection) {
               keep =
                 blendedProm >= 0.7 ||
@@ -1303,8 +1316,8 @@ export function analyzeAudioAndGenerateCharts(
                 (slot.drumSalience >= 1.28 && slot.prominence >= 0.56);
             } else {
               keep =
-                slot.prominence >= (isQuietSection ? 0.88 : 0.84) &&
-                (slot.melSalience >= 1.24 || slot.drumSalience >= 1.3);
+                slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
+                (slot.melSalience >= 1.14 || slot.drumSalience >= 1.2);
             }
           } else {
             // Merciless: tight melodic/drum syncopations in verses & soft riffs, full 8th chorus drive!

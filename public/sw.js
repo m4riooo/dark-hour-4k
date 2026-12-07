@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dark-hour-4k-v2';
+const CACHE_NAME = 'dark-hour-4k-v4';
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -22,8 +22,14 @@ self.addEventListener('fetch', (event) => {
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin !== self.location.origin) return;
 
+  const isAppShell =
+    event.request.mode === 'navigate' ||
+    reqUrl.pathname.endsWith('/') ||
+    reqUrl.pathname.endsWith('/index.html') ||
+    reqUrl.pathname.endsWith('/manifest.webmanifest');
+
   event.respondWith(
-    fetch(event.request)
+    fetch(isAppShell ? new Request(event.request, { cache: 'no-store' }) : event.request)
       .then((res) => {
         if (res && res.status === 200) {
           const copy = res.clone();

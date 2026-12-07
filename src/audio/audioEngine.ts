@@ -262,6 +262,27 @@ class P3RAudioEngine {
     this.playSong(song, startSec, onEnded).catch(() => onEnded?.());
   }
 
+  /**
+   * Starts a pre-cached buffer synchronously (zero async microtask delay after countdown hits 0).
+   */
+  public playCachedSongSync(
+    song: SongTrack,
+    fromSec = 0,
+    onEnded?: () => void,
+    rate = 1.0
+  ): boolean {
+    const cached = this.bufferCache.get(song.id);
+    if (!cached) return false;
+    const ctx = this.ensureContext();
+    if (ctx.state !== 'running') return false;
+    this.stopSong();
+    this.currentBuffer = cached;
+    this.onEndedCallback = onEnded || null;
+    this.playbackRate = rate;
+    this.startBufferAt(fromSec, false, rate);
+    return true;
+  }
+
   public async playSong(
     song: SongTrack,
     fromSec = 0,
@@ -397,9 +418,11 @@ class P3RAudioEngine {
   public getCurrentTimeSec(): number {
     if (!this.ctx) return 0;
     if (!this.playing) return this.pauseOffsetSec;
-    const hwLat =
+    const hwLat = Math.min(
+      0.25,
       (this.ctx.baseLatency || 0) +
-      ((this.ctx as AudioContext & { outputLatency?: number }).outputLatency || 0);
+        ((this.ctx as AudioContext & { outputLatency?: number }).outputLatency || 0)
+    );
     return Math.max(
       0,
       this.anchorSongSec + (this.ctx.currentTime - this.anchorCtxSec - hwLat) * this.playbackRate

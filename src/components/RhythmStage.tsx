@@ -499,6 +499,7 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
     try {
       await audioEngine.prepareSongBuffer(song);
       if (myRunId !== runIdRef.current) return;
+      audioEngine.ensureContext();
       // Start 1.8s countdown (3 · 2 · 1) so player gets ready & sees first notes approaching!
       st.countdownMode = 'start';
       st.countdownMax = 1.8;
@@ -780,8 +781,15 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
           st.countdownTimer = 0;
           st.countdownMode = 'none';
           if (finishedMode === 'start') {
-            st.clockInitialized = false;
-            audioEngine.playSong(song, 0, () => finishSong()).catch(() => {});
+            const startedSync = audioEngine.playCachedSongSync(song, 0, () => finishSong());
+            if (startedSync) {
+              st.smoothTimeMs = audioEngine.getCurrentTimeMs() - cfg.audioOffsetMs;
+              st.clockInitialized = true;
+              st.songPlaybackStarted = true;
+            } else {
+              st.clockInitialized = false;
+              audioEngine.playSong(song, 0, () => finishSong()).catch(() => {});
+            }
           } else if (finishedMode === 'resume') {
             st.clockInitialized = false;
             audioEngine.resumeSong();
