@@ -32,7 +32,8 @@ import {
   saveCustomSongToDb,
   updateCustomSongTrack,
 } from './audio/customSongStore';
-import { analyzeAudioAndGenerateCharts, CURRENT_CHART_VERSION } from './audio/beatDetector';
+import { CURRENT_CHART_VERSION } from './audio/beatDetector';
+import { analyzeAudioBufferAsync } from './audio/beatAnalysis';
 import { audioEngine } from './audio/audioEngine';
 import { RhythmStage } from './components/RhythmStage';
 import { ResultScreen } from './components/ResultScreen';
@@ -40,6 +41,8 @@ import { BeatmapEditor } from './components/BeatmapEditor';
 import { CalibrationModal } from './components/CalibrationModal';
 import { DEFAULT_KEYBINDS, formatKeyLabel } from './utils/keybinds';
 import { isDh4kBuffer, packSongPackage, unpackSongPackage } from './utils/dh4kPackage';
+import { sanitizeCharts } from './utils/songValidation';
+import { readJson, writeJson } from './utils/storage';
 
 type ScreenState = 'hub' | 'play' | 'result' | 'editor';
 
@@ -78,32 +81,49 @@ export const App: React.FC = () => {
   const [screen, setScreen] = useState<ScreenState>('hub');
   const [songs, setSongs] = useState<SongTrack[]>(() => {
     const builtins = getBuiltinSongs();
-    try {
-      const savedOverrides = JSON.parse(localStorage.getItem(BUILTIN_OVERRIDES_KEY) || '{}');
-      return builtins.map((s) => (savedOverrides[s.id] ? { ...s, charts: savedOverrides[s.id] } : s));
-    } catch {
-      return builtins;
-    }
+    const savedOverrides = readJson<Record<string, unknown>>(BUILTIN_OVERRIDES_KEY, {});
+    return builtins.map((song) => {
+      const override = savedOverrides[song.id];
+      if (!override) return song;
+      try {
+        return { ...song, charts: sanitizeCharts(override) };
+      } catch {
+        return song;
+      }
+    });
   });
 
   const [selectedSongId, setSelectedSongId] = useState<string>('builtin-ambush');
   const [difficulty, setDifficulty] = useState<Difficulty>('normal');
   const [settings, setSettings] = useState<UserSettings>(() => {
-    try {
-      const raw = localStorage.getItem(SETTINGS_KEY);
-      return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
-    } catch {
-      return DEFAULT_SETTINGS;
-    }
+    const stored = readJson<Partial<UserSettings>>(SETTINGS_KEY, {});
+    const keybinds =
+      Array.isArray(stored.keybinds) &&
+      stored.keybinds.length === 4 &&
+      stored.keybinds.every((key) => typeof key === 'string' && key.length > 0)
+        ? (stored.keybinds as [string, string, string, string])
+        : DEFAULT_SETTINGS.keybinds;
+    const hitSoundMode =
+      stored.hitSoundMode === 'soft' || stored.hitSoundMode === 'crisp' || stored.hitSoundMode === 'off'
+        ? stored.hitSoundMode
+        : DEFAULT_SETTINGS.hitSoundMode;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      keybinds,
+      hitSoundMode,
+      audioOffsetMs: Number.isFinite(Number(stored.audioOffsetMs))
+        ? Math.max(-500, Math.min(500, Number(stored.audioOffsetMs)))
+        : DEFAULT_SETTINGS.audioOffsetMs,
+      noteSpeed: Number.isFinite(Number(stored.noteSpeed))
+        ? Math.max(0.7, Math.min(2.2, Number(stored.noteSpeed)))
+        : DEFAULT_SETTINGS.noteSpeed,
+    };
   });
 
-  const [records, setRecords] = useState<Record<string, SongBestRecord>>(() => {
-    try {
-      return normalizeRecordMap(JSON.parse(localStorage.getItem(HIGHSCORES_KEY) || '{}'));
-    } catch {
-      return {};
-    }
-  });
+  const [records, setRecords] = useState<Record<string, SongBestRecord>>(() =>
+    normalizeRecordMap(readJson<Record<string, unknown>>(HIGHSCORES_KEY, {}))
+  );
 
   const [lastResult, setLastResult] = useState<PlayResult | null>(null);
   const [lastWasRecord, setLastWasRecord] = useState(false);
@@ -113,16 +133,15 @@ export const App: React.FC = () => {
   const [isPortraitMobile, setIsPortraitMobile] = useState(false);
   const [dismissPortraitWarn, setDismissPortraitWarn] = useState(false);
   const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
+  const [songPendingDelete, setSongPendingDelete] = useState<SongTrack | null>(null);
 
   const mp3InputRef = useRef<HTMLInputElement | null>(null);
   const dh4kInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Wake audio hardware on first interaction so previews start instantly
+  // Wake audio hardware on first interaction. Only the selected song is warmed by the
+  // effect below, so the first tap never blocks rendering every builtin track at once.
   useEffect(() => {
-    const wakeAudio = () => {
-      audioEngine.unlockOnUserGesture();
-      getBuiltinSongs().forEach((b) => audioEngine.warmSongInBackground(b));
-    };
+    const wakeAudio = () => audioEngine.unlockOnUserGesture();
     window.addEventListener('pointerdown', wakeAudio, { once: true });
     window.addEventListener('keydown', wakeAudio, { once: true });
     return () => {
@@ -131,7 +150,15 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Load custom MP3s and upgrade outdated beatmaps
+  // Ask the browser to keep IndexedDB (imported MP3s) from being evicted on iOS.
+  useEffect(() => {
+    if (navigator.storage?.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+  }, []);
+
+  // Load custom MP3s. Outdated beatmaps are upgraded on demand (when the song is
+  // selected/played or via "Regerar Auto-Beatmap") instead of blocking the boot.
   useEffect(() => {
     let cancelled = false;
     loadAllCustomSongsFull().then(async (storedList) => {
@@ -141,30 +168,6 @@ export const App: React.FC = () => {
         audioEngine.registerCustomBlob(item.track.id, item.audioData);
       }
       setSongs((prev) => [...prev.filter((p) => !p.isCustom), ...storedList.map((s) => s.track)]);
-
-      const outdated = storedList.filter((s) => s.track.chartVersion !== CURRENT_CHART_VERSION);
-      if (outdated.length === 0) return;
-
-      setImportingStatus(`Atualizando ${outdated.length} música(s) para o Auto-Beatmap v${CURRENT_CHART_VERSION}...`);
-      for (const item of outdated) {
-        try {
-          const decoded = await audioEngine.decodeAudioArrayBuffer(item.audioData);
-          audioEngine.cacheBuffer(item.track.id, decoded);
-          const analyzed = analyzeAudioAndGenerateCharts(decoded, item.track.id);
-          const upgraded: SongTrack = {
-            ...item.track,
-            bpm: analyzed.bpm,
-            previewStartSec: analyzed.previewStartSec,
-            chartVersion: CURRENT_CHART_VERSION,
-            charts: analyzed.charts,
-          };
-          await saveCustomSongToDb(upgraded, item.audioData);
-          if (!cancelled) setSongs((prev) => prev.map((s) => (s.id === upgraded.id ? upgraded : s)));
-        } catch (e) {
-          console.error('Falha ao atualizar beatmap antigo:', e);
-        }
-      }
-      if (!cancelled) setImportingStatus(null);
     });
     return () => {
       cancelled = true;
@@ -173,7 +176,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     audioEngine.setAudioPreferences(settings.musicVolume, settings.sfxVolume, settings.hitSoundMode);
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    writeJson(SETTINGS_KEY, settings);
   }, [settings]);
 
   useEffect(() => {
@@ -222,7 +225,7 @@ export const App: React.FC = () => {
     setImportingStatus(`Regerando Auto-Beatmap de "${song.title}"...`);
     try {
       const decoded = await audioEngine.prepareSongBuffer(song);
-      const analyzed = analyzeAudioAndGenerateCharts(decoded, song.id);
+      const analyzed = await analyzeAudioBufferAsync(decoded, song.id);
       const updated: SongTrack = {
         ...song,
         bpm: analyzed.bpm,
@@ -246,27 +249,29 @@ export const App: React.FC = () => {
       if (!audioData || audioData.byteLength === 0) {
         throw new Error('Pacote sem arquivo de áudio.');
       }
+      // Re-importing the same song must replace the old blob and decoded buffer.
+      audioEngine.revokeCustomBlob(track.id);
       audioEngine.registerCustomBlob(track.id, audioData);
       const decoded = await audioEngine.decodeAudioArrayBuffer(audioData);
       audioEngine.cacheBuffer(track.id, decoded);
-      await saveCustomSongToDb(track, audioData);
+      const reconciled: SongTrack = { ...track, durationSec: Math.round(decoded.duration) };
+      await saveCustomSongToDb(reconciled, audioData);
 
       setSongs((prev) => {
         const exists = prev.some((s) => s.id === track.id);
-        return exists ? prev.map((s) => (s.id === track.id ? track : s)) : [...prev, track];
+        return exists ? prev.map((s) => (s.id === track.id ? reconciled : s)) : [...prev, reconciled];
       });
       setSelectedSongId(track.id);
     } else {
+      if (!songs.some((s) => s.id === track.id)) {
+        throw new Error('Este pacote não corresponde a uma música builtin deste jogo.');
+      }
       setSongs((prev) =>
         prev.map((s) => (s.id === track.id ? { ...s, charts: track.charts } : s))
       );
-      try {
-        const current = JSON.parse(localStorage.getItem(BUILTIN_OVERRIDES_KEY) || '{}');
-        current[track.id] = track.charts;
-        localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(current));
-      } catch {
-        // ignore
-      }
+      const current = readJson<Record<string, unknown>>(BUILTIN_OVERRIDES_KEY, {});
+      current[track.id] = track.charts;
+      writeJson(BUILTIN_OVERRIDES_KEY, current);
       setSelectedSongId(track.id);
     }
 
@@ -289,8 +294,9 @@ export const App: React.FC = () => {
       await importDh4kArrayBuffer(arrayBuf, file.name);
     } catch (err) {
       console.error(err);
-      setImportingStatus('Arquivo inválido. Selecione um pacote .dh4k exportado do jogo.');
-      setTimeout(() => setImportingStatus(null), 3500);
+      const detail = err instanceof Error ? err.message : 'arquivo inválido';
+      setImportingStatus(`Falha ao importar: ${detail}`);
+      setTimeout(() => setImportingStatus(null), 4000);
     }
   };
 
@@ -359,10 +365,10 @@ export const App: React.FC = () => {
       }
 
       const id = `custom-${Date.now()}`;
-      audioEngine.registerCustomBlob(id, arrayBuf);
+      audioEngine.registerCustomBlob(id, arrayBuf, file.type || undefined);
 
       const decoded = await audioEngine.decodeAudioArrayBuffer(arrayBuf);
-      const analyzed = analyzeAudioAndGenerateCharts(decoded, id);
+      const analyzed = await analyzeAudioBufferAsync(decoded, id);
       const newTrack: SongTrack = {
         id,
         title: file.name.replace(/\.[^/.]+$/, '').toUpperCase().slice(0, 34),
@@ -391,14 +397,29 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDeleteCustomSong = async (songId: string, ev: React.MouseEvent) => {
+  const requestDeleteCustomSong = (song: SongTrack, ev: React.MouseEvent) => {
     ev.stopPropagation();
     audioEngine.stopSong();
-    audioEngine.revokeCustomBlob(songId);
-    await deleteCustomSongFromDb(songId);
+    setPreviewPlayingId(null);
+    setSongPendingDelete(song);
+  };
+
+  const confirmDeleteCustomSong = async () => {
+    const song = songPendingDelete;
+    if (!song) return;
+    setSongPendingDelete(null);
+    try {
+      await deleteCustomSongFromDb(song.id);
+    } catch (err) {
+      console.error('Falha ao remover música:', err);
+      setImportingStatus('Não foi possível remover a música. Tente novamente.');
+      setTimeout(() => setImportingStatus(null), 3500);
+      return;
+    }
+    audioEngine.revokeCustomBlob(song.id);
     setSongs((prev) => {
-      const next = prev.filter((s) => s.id !== songId);
-      if (selectedSongId === songId && next.length > 0) setSelectedSongId(next[0].id);
+      const next = prev.filter((s) => s.id !== song.id);
+      if (selectedSongId === song.id && next.length > 0) setSelectedSongId(next[0].id);
       return next;
     });
   };
@@ -412,7 +433,7 @@ export const App: React.FC = () => {
       setImportingStatus(`Sincronizando "${selectedSong.title}" para Auto-Beatmap v${CURRENT_CHART_VERSION}...`);
       try {
         const decoded = await audioEngine.prepareSongBuffer(selectedSong);
-        const analyzed = analyzeAudioAndGenerateCharts(decoded, selectedSong.id);
+        const analyzed = await analyzeAudioBufferAsync(decoded, selectedSong.id);
         const upgraded: SongTrack = {
           ...selectedSong,
           bpm: analyzed.bpm,
@@ -452,7 +473,7 @@ export const App: React.FC = () => {
         fullCombo: Boolean(old?.fullCombo || result.fullCombo),
       };
       const next = { ...prev, [key]: updatedRec };
-      localStorage.setItem(HIGHSCORES_KEY, JSON.stringify(next));
+      writeJson(HIGHSCORES_KEY, next);
       return next;
     });
     setScreen('result');
@@ -468,13 +489,9 @@ export const App: React.FC = () => {
     if (updatedSong.isCustom) {
       await updateCustomSongTrack(updatedSong);
     } else {
-      try {
-        const current = JSON.parse(localStorage.getItem(BUILTIN_OVERRIDES_KEY) || '{}');
-        current[updatedSong.id] = updatedSong.charts;
-        localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(current));
-      } catch {
-        // ignore
-      }
+      const current = readJson<Record<string, unknown>>(BUILTIN_OVERRIDES_KEY, {});
+      current[updatedSong.id] = updatedSong.charts;
+      writeJson(BUILTIN_OVERRIDES_KEY, current);
     }
   };
 
@@ -602,6 +619,7 @@ export const App: React.FC = () => {
                         <button
                           className={`mini-icon-btn ${previewPlayingId === song.id ? 'playing' : ''}`}
                           title="Ouvir prévia"
+                          aria-label={`Ouvir prévia de ${song.title}`}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             handleTogglePreview(song);
@@ -614,6 +632,7 @@ export const App: React.FC = () => {
                             <button
                               className="mini-icon-btn"
                               title="Regerar Auto-Beatmap"
+                              aria-label={`Regerar beatmap de ${song.title}`}
                               onClick={(ev) => handleReanalyzeSong(song, ev)}
                             >
                               <RefreshCw size={14} />
@@ -621,7 +640,8 @@ export const App: React.FC = () => {
                             <button
                               className="mini-icon-btn del"
                               title="Remover música"
-                              onClick={(ev) => handleDeleteCustomSong(song.id, ev)}
+                              aria-label={`Remover ${song.title}`}
+                              onClick={(ev) => requestDeleteCustomSong(song, ev)}
                             >
                               <Trash2 size={14} />
                             </button>
@@ -736,6 +756,38 @@ export const App: React.FC = () => {
 
       {showCalibration && (
         <CalibrationModal settings={settings} onChange={setSettings} onClose={() => setShowCalibration(false)} />
+      )}
+
+      {songPendingDelete && (
+        <div className="stage-overlay">
+          <div className="p3r-modal-card">
+            <div className="modal-top-row">
+              <div>
+                <div className="p3r-tag danger-tag">CONFIRMAR REMOÇÃO</div>
+                <h2>APAGAR MÚSICA?</h2>
+              </div>
+              <button
+                className="icon-close-btn"
+                onClick={() => setSongPendingDelete(null)}
+                aria-label="Cancelar remoção"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <p className="pause-hint">
+              <strong>{songPendingDelete.title}</strong> e o áudio salvo neste dispositivo serão
+              removidos. Essa ação não pode ser desfeita.
+            </p>
+            <div className="pause-actions">
+              <button className="p3r-btn" onClick={() => setSongPendingDelete(null)}>
+                CANCELAR
+              </button>
+              <button className="p3r-btn danger" onClick={confirmDeleteCustomSong}>
+                <Trash2 size={17} /> APAGAR MÚSICA
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showIphoneGuide && (

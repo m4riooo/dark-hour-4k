@@ -10,6 +10,7 @@ import {
 } from '../types';
 import { audioEngine } from '../audio/audioEngine';
 import { DEFAULT_KEYBINDS, formatKeyLabel } from '../utils/keybinds';
+import { resolveHoldRelease, type HoldReleaseOutcome } from '../utils/holdRelease';
 import {
   createScreenShatterShards,
   drawAllOutAttackFinale,
@@ -95,8 +96,17 @@ function getHighwayGeometry(w: number, h: number, isTouchDevice: boolean) {
   return { topW, botW, topY, judgeY, centerX, div1, div2, div3 };
 }
 
+/**
+ * Touch layout is chosen by the *primary* pointer, not by touch support alone.
+ * `maxTouchPoints > 0` is also true on touch-screen laptops, which would wrongly
+ * switch desktop players to the phone layout.
+ */
 function detectTouch(): boolean {
-  return typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia('(pointer: coarse)').matches;
+  }
+  return 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 }
 
 function formatClockSec(sec: number): string {
@@ -135,6 +145,7 @@ function createInitialState(notes: RuntimeNote[], isTouchMode: boolean) {
     oneMoreUntilMs: 0,
     theurgiesTriggered: 0,
     shiftsTriggered: 0,
+    holdBreaks: 0,
     timingSumMs: 0,
     timingCount: 0,
     counts: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 } as Record<Judgment, number>,
@@ -305,7 +316,6 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       if (st.timingMarks.length > 16) st.timingMarks.shift();
 
       const isFever = nowMs < st.theurgyActiveUntilMs;
-      const trackColor = isFever ? '#ffe047' : st.combo >= 50 ? '#84ff9f' : ACCENT;
       const isOneMore = nowMs < st.oneMoreUntilMs;
       const base = judgment === 'PERFECT' ? 1000 : judgment === 'GREAT' ? 700 : 350;
       const comboMult = 1 + Math.min(1.5, Math.floor(st.combo / 10) * 0.1);
@@ -391,10 +401,11 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
       counts: { ...st.counts },
       accuracy,
       rank,
-      fullCombo: st.counts.MISS === 0,
+      fullCombo: st.counts.MISS === 0 && st.holdBreaks === 0,
       avgTimingOffsetMs,
       theurgiesTriggered: st.theurgiesTriggered,
       shiftsTriggered: st.shiftsTriggered,
+      holdBreaks: st.holdBreaks,
       cleared: true,
       noFailUsed: settingsRef.current.noFail,
     };
@@ -454,25 +465,79 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
         spawnParticles(hitX, hitY, 'rgba(0,229,255,0.35)', 3, false);
       }
     },
-    [applyJudgment, completeAndProceedToResults, loadingAudio, settings.audioOffsetMs, spawnParticles]
+    [applyJudgment, completeAndProceedToResults, loadingAudio, spawnParticles]
   );
 
-  const releaseLane = useCallback((lane: number) => {
-    const st = stateRef.current;
-    st.lanePressed[lane] = false;
-    const nowMs = st.clockInitialized
-      ? st.smoothTimeMs
-      : audioEngine.getCurrentTimeMs() - settingsRef.current.audioOffsetMs;
+  const judgeEarlyHoldRelease = useCallback(
+    (note: RuntimeNote, nowMs: number, outcome: HoldReleaseOutcome) => {
+      const st = stateRef.current;
+      const canvas = canvasRef.current;
+      const geo = getHighwayGeometry(
+        canvas ? canvas.clientWidth : 844,
+        canvas ? canvas.clientHeight : 390,
+        st.isTouchMode
+      );
+      const x = geo.centerX - geo.botW / 2 + (geo.botW / 4) * (note.lane + 0.5);
+      const y = geo.judgeY;
+      note.holdReleased = true;
 
-    for (const n of st.notes) {
-      if (n.holding && n.lane === lane) {
-        n.holding = false;
-        if (n.durationMs && nowMs < n.timeMs + n.durationMs - 140) {
-          n.holdReleased = true;
-        }
+      // Releasing before half the hold means the body was never performed: full MISS.
+      if (outcome === 'miss') {
+        applyJudgment('MISS', note, x, y, nowMs);
+        return;
       }
-    }
-  }, []);
+
+      // Late release still breaks the combo and costs points, but is not a missed note.
+      st.holdBreaks += 1;
+      st.combo = 0;
+      st.score = Math.max(0, st.score - 300);
+      st.hp = Math.max(settingsRef.current.noFail ? 1 : 0, st.hp - 5);
+      audioEngine.playHitSfx('MISS');
+      st.judges.push({
+        text: 'HOLD BREAK',
+        subText: '-300',
+        color: '#ff9f43',
+        x,
+        y: y - 22,
+        age: 0,
+      });
+      st.laneHitFlash[note.lane] = 0.2;
+      st.laneHitColor[note.lane] = '#ff9f43';
+      spawnParticles(x, y, '#ff9f43', 8, true);
+      if (!settingsRef.current.noFail && st.hp <= 0) triggerGameOver();
+    },
+    [applyJudgment, spawnParticles, triggerGameOver]
+  );
+
+  const releaseLane = useCallback(
+    (lane: number) => {
+      const st = stateRef.current;
+      st.lanePressed[lane] = false;
+      const nowMs = st.clockInitialized
+        ? st.smoothTimeMs
+        : audioEngine.getCurrentTimeMs() - settingsRef.current.audioOffsetMs;
+
+      for (const n of st.notes) {
+        if (!n.holding || n.lane !== lane) continue;
+        if (!n.durationMs) {
+          n.holding = false;
+          continue;
+        }
+        const outcome = resolveHoldRelease(nowMs - n.timeMs, n.durationMs);
+        // Releasing inside the final grace window lets the hold finish normally.
+        if (outcome === 'complete') continue;
+
+        n.holding = false;
+        // Pausing mid-hold must not punish the player for letting go of the controls.
+        if (st.paused || st.finished || st.finaleActive || st.countdownTimer > 0) {
+          n.holdReleased = true;
+          continue;
+        }
+        judgeEarlyHoldRelease(n, nowMs, outcome);
+      }
+    },
+    [judgeEarlyHoldRelease]
+  );
 
   const startNewRun = useCallback(async () => {
     const myRunId = ++runIdRef.current;
@@ -519,6 +584,8 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
   useEffect(() => {
     startNewRun();
     return () => {
+      // Bump the run id so an in-flight startNewRun cannot call setState after unmount.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       runIdRef.current++;
       audioEngine.stopSong();
     };

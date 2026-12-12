@@ -46,6 +46,11 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
               PRECISÃO: <strong>{result.accuracy}%</strong> • MAX COMBO:{' '}
               <strong>{result.maxCombo}x</strong> • THEURGY: <strong>{result.theurgiesTriggered}x</strong>
             </div>
+            {!!result.holdBreaks && (
+              <div className="hold-break-line">
+                HOLD BREAK <strong>{result.holdBreaks}×</strong> • COMBO ZERADO
+              </div>
+            )}
           </div>
         </div>
 

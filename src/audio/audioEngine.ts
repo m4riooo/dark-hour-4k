@@ -9,6 +9,29 @@ function toPerceptualGain(vol: number, headroom: number): number {
   return headroom * Math.pow(clamped, 2.35);
 }
 
+/** Keeps decoded PCM under a mobile-friendly budget (~1 min stereo at 44.1kHz ≈ 21 MB). */
+const MAX_CACHED_AUDIO_BYTES = 96 * 1024 * 1024;
+
+function audioBufferBytes(buffer: AudioBuffer): number {
+  return buffer.length * buffer.numberOfChannels * 4;
+}
+
+/** Detects the real container so Blob previews work on Safari (WAV/M4A are not MP3). */
+function sniffAudioMime(raw: ArrayBuffer): string {
+  const len = Math.min(12, raw.byteLength);
+  if (len >= 4) {
+    const h = new Uint8Array(raw, 0, len);
+    if (h[0] === 0x49 && h[1] === 0x44 && h[2] === 0x33) return 'audio/mpeg'; // "ID3"
+    if (h[0] === 0x52 && h[1] === 0x49 && h[2] === 0x46 && h[3] === 0x46) return 'audio/wav'; // "RIFF"
+    if (h[0] === 0x4f && h[1] === 0x67 && h[2] === 0x67 && h[3] === 0x53) return 'audio/ogg'; // "OggS"
+    if (len >= 8 && h[4] === 0x66 && h[5] === 0x74 && h[6] === 0x79 && h[7] === 0x70) {
+      return 'audio/mp4'; // "ftyp" (M4A/AAC)
+    }
+    if (h[0] === 0xff && (h[1] & 0xe0) === 0xe0) return 'audio/mpeg'; // MPEG frame sync
+  }
+  return 'audio/mpeg';
+}
+
 class P3RAudioEngine {
   private ctx: AudioContext | null = null;
   private musicGain: GainNode | null = null;
@@ -25,6 +48,7 @@ class P3RAudioEngine {
   private currentBuffer: AudioBuffer | null = null;
   private bufferCache = new Map<string, AudioBuffer>();
   private inFlightLoads = new Map<string, Promise<AudioBuffer>>();
+  private playbackGeneration = 0;
 
   private previewBlobUrls = new Map<string, string>();
   private htmlPreviewEl: HTMLAudioElement | null = null;
@@ -135,9 +159,11 @@ class P3RAudioEngine {
     }
   }
 
-  public registerCustomBlob(songId: string, rawData: ArrayBuffer): void {
+  public registerCustomBlob(songId: string, rawData: ArrayBuffer, mimeType?: string): void {
     if (this.previewBlobUrls.has(songId)) return;
-    const blob = new Blob([rawData], { type: 'audio/mpeg' });
+    const safeMime =
+      mimeType && mimeType.startsWith('audio/') ? mimeType : sniffAudioMime(rawData);
+    const blob = new Blob([rawData], { type: safeMime });
     this.previewBlobUrls.set(songId, URL.createObjectURL(blob));
   }
 
@@ -181,11 +207,47 @@ class P3RAudioEngine {
   }
 
   public cacheBuffer(songId: string, buffer: AudioBuffer): void {
+    this.cacheSongBuffer(songId, buffer);
+  }
+
+  private cacheSongBuffer(songId: string, buffer: AudioBuffer): void {
+    const existing = this.bufferCache.get(songId);
+    if (existing === buffer) {
+      // Refresh LRU position without re-triggering eviction.
+      this.bufferCache.delete(songId);
+      this.bufferCache.set(songId, buffer);
+      return;
+    }
+    this.bufferCache.delete(songId);
     this.bufferCache.set(songId, buffer);
+    this.trimBufferCache();
+  }
+
+  private getCachedBuffer(songId: string): AudioBuffer | undefined {
+    const buffer = this.bufferCache.get(songId);
+    if (buffer) {
+      // Map insertion order is our LRU order.
+      this.bufferCache.delete(songId);
+      this.bufferCache.set(songId, buffer);
+    }
+    return buffer;
+  }
+
+  private trimBufferCache(): void {
+    let total = 0;
+    for (const buffer of this.bufferCache.values()) total += audioBufferBytes(buffer);
+    if (total <= MAX_CACHED_AUDIO_BYTES) return;
+    for (const [id, buffer] of this.bufferCache) {
+      if (total <= MAX_CACHED_AUDIO_BYTES || this.bufferCache.size <= 1) break;
+      // Never evict the song currently playing/anchored.
+      if (buffer === this.currentBuffer) continue;
+      this.bufferCache.delete(id);
+      total -= audioBufferBytes(buffer);
+    }
   }
 
   public async prepareSongBuffer(song: SongTrack): Promise<AudioBuffer> {
-    const cached = this.bufferCache.get(song.id);
+    const cached = this.getCachedBuffer(song.id);
     if (cached) return cached;
 
     const inflight = this.inFlightLoads.get(song.id);
@@ -195,7 +257,7 @@ class P3RAudioEngine {
       const ctx = this.ensureContext();
       if (!song.isCustom && song.synthPreset) {
         const rendered = renderPresetAudioSync(ctx, song.synthPreset);
-        this.bufferCache.set(song.id, rendered);
+        this.cacheSongBuffer(song.id, rendered);
         return rendered;
       }
 
@@ -205,7 +267,7 @@ class P3RAudioEngine {
       }
       this.registerCustomBlob(song.id, stored.audioData);
       const decoded = await this.decodeAudioArrayBuffer(stored.audioData);
-      this.bufferCache.set(song.id, decoded);
+      this.cacheSongBuffer(song.id, decoded);
       return decoded;
     })();
 
@@ -222,10 +284,10 @@ class P3RAudioEngine {
     const ctx = this.ensureContext();
     const startSec = song.previewStartSec ?? Math.min(12, song.durationSec * 0.22);
 
-    let buf = this.bufferCache.get(song.id);
+    let buf = this.getCachedBuffer(song.id);
     if (!buf && !song.isCustom && song.synthPreset) {
       buf = renderPresetAudioSync(ctx, song.synthPreset);
-      this.bufferCache.set(song.id, buf);
+      this.cacheSongBuffer(song.id, buf);
     }
 
     if (buf) {
@@ -271,7 +333,7 @@ class P3RAudioEngine {
     onEnded?: () => void,
     rate = 1.0
   ): boolean {
-    const cached = this.bufferCache.get(song.id);
+    const cached = this.getCachedBuffer(song.id);
     if (!cached) return false;
     const ctx = this.ensureContext();
     if (ctx.state !== 'running') return false;
@@ -289,13 +351,22 @@ class P3RAudioEngine {
     onEnded?: () => void,
     rate = 1.0
   ): Promise<void> {
-    this.stopSong();
+    const generation = ++this.playbackGeneration;
+    this.playing = false;
+    this.pauseOffsetSec = 0;
+    this.onEndedCallback = null;
+    this.stopSourceNodeOnly();
+
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
+    if (generation !== this.playbackGeneration) return;
 
     const buffer = await this.prepareSongBuffer(song);
+    // If stopSong()/pauseSong()/another playSong() happened while decoding, abort cleanly.
+    if (generation !== this.playbackGeneration) return;
+
     this.currentBuffer = buffer;
     this.onEndedCallback = onEnded || null;
     this.playbackRate = rate;
@@ -388,6 +459,7 @@ class P3RAudioEngine {
   }
 
   public pauseSong(): void {
+    this.playbackGeneration += 1;
     if (!this.playing || !this.ctx) return;
     this.pauseOffsetSec = this.getCurrentTimeSec();
     this.playing = false;
@@ -401,6 +473,7 @@ class P3RAudioEngine {
   }
 
   public stopSong(): void {
+    this.playbackGeneration += 1;
     this.playing = false;
     this.pauseOffsetSec = 0;
     this.playbackRate = 1.0;

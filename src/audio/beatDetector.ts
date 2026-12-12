@@ -122,33 +122,59 @@ export interface AnalyzeChartOptions {
   shiftHalfBeat?: boolean;
 }
 
-export function analyzeAudioAndGenerateCharts(
-  buffer: AudioBuffer,
-  songId: string,
-  options?: AnalyzeChartOptions
-): AnalyzedAudioResult {
+export interface MonoPcm {
+  samples: Float32Array;
+  sampleRate: number;
+}
+
+/**
+ * Downmixes to mono and anti-alias decimates to ~22 kHz.
+ * Kept cheap so it can run on the UI thread before handing the samples to the worker.
+ */
+export function prepareMonoPcm(buffer: AudioBuffer): MonoPcm {
   const origSr = buffer.sampleRate;
   const ch0 = buffer.getChannelData(0);
   const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
 
-  // 1. Anti-aliased 2x decimation to ~22050 Hz mono
   const decim = origSr >= 38000 ? 2 : 1;
-  const sr = origSr / decim;
+  const sampleRate = origSr / decim;
   const monoLen = Math.floor(ch0.length / decim);
-  const mono = new Float32Array(monoLen);
+  const samples = new Float32Array(monoLen);
 
   if (decim === 2) {
     for (let i = 0; i < monoLen; i++) {
       const idx = i * 2;
       const s0 = (ch0[idx] + ch1[idx]) * 0.5;
       const s1 = idx + 1 < ch0.length ? (ch0[idx + 1] + ch1[idx + 1]) * 0.5 : s0;
-      mono[i] = (s0 + s1) * 0.5;
+      samples[i] = (s0 + s1) * 0.5;
     }
   } else {
     for (let i = 0; i < monoLen; i++) {
-      mono[i] = (ch0[i] + ch1[i]) * 0.5;
+      samples[i] = (ch0[i] + ch1[i]) * 0.5;
     }
   }
+
+  return { samples, sampleRate };
+}
+
+export function analyzeAudioAndGenerateCharts(
+  buffer: AudioBuffer,
+  songId: string,
+  options?: AnalyzeChartOptions
+): AnalyzedAudioResult {
+  const { samples, sampleRate } = prepareMonoPcm(buffer);
+  return analyzeMonoPcm(samples, sampleRate, buffer.duration, songId, options);
+}
+
+/** Core analysis over pre-downmixed mono PCM (shared by the main thread and the worker). */
+export function analyzeMonoPcm(
+  mono: Float32Array,
+  sr: number,
+  durationSec: number,
+  songId: string,
+  options?: AnalyzeChartOptions
+): AnalyzedAudioResult {
+  const monoLen = mono.length;
 
   // Map Hz band boundaries to exact FFT bins for ANY hardware sample rate (44.1 kHz, 48 kHz, 96 kHz...)
   const hzPerBin = sr / FFT_SIZE;
@@ -359,7 +385,6 @@ export function analyzeAudioAndGenerateCharts(
   }
 
   const sortedFlux = Float32Array.from(flux).sort();
-  const p72Flux = Math.max(0.005, sortedFlux[Math.floor(numFrames * 0.72)] || 0.05);
   const p90Flux = Math.max(0.01, sortedFlux[Math.floor(numFrames * 0.9)] || 0.1);
   const p96Flux = Math.max(p90Flux, sortedFlux[Math.floor(numFrames * 0.96)] || p90Flux);
   const p99Flux = Math.max(p96Flux, sortedFlux[Math.floor(numFrames * 0.988)] || p96Flux);
@@ -368,7 +393,6 @@ export function analyzeAudioAndGenerateCharts(
   const sortedSnare = Float32Array.from(snareFluxArr).sort();
   const p96Snare = Math.max(0.01, sortedSnare[Math.floor(numFrames * 0.97)] || 0.05);
   const sortedMel = Float32Array.from(melEnv).sort();
-  const p72Mel = Math.max(0.004, sortedMel[Math.floor(numFrames * 0.72)] || 0.02);
   const p96Mel = Math.max(0.01, sortedMel[Math.floor(numFrames * 0.96)] || 0.05);
   const p99Mel = Math.max(p96Mel, sortedMel[Math.floor(numFrames * 0.99)] || p96Mel);
   const sortedRms = Float32Array.from(frameRms).sort();
@@ -496,7 +520,7 @@ export function analyzeAudioAndGenerateCharts(
   // Pick top active chunks (including mid-track active chunk on long tracks > 90s so both verse and climax count!)
   const meterWindows: [number, number][] = [];
   const chunkDurMs = 14000;
-  const totalDurMs = buffer.duration * 1000;
+  const totalDurMs = durationSec * 1000;
   const chunkScores: { startMs: number; score: number }[] = [];
   for (let sMs = 3000; sMs < totalDurMs - chunkDurMs - 1000; sMs += chunkDurMs) {
     const f0 = Math.floor((sMs / 1000) * frameRate);
@@ -656,7 +680,7 @@ export function analyzeAudioAndGenerateCharts(
   let exactBpm = winnerCoarse;
   let bestPhaseMs = 0;
   let fineBestScore = -1;
-  const maxTrackMs = Math.min(buffer.duration * 1000 - 600, 180000);
+  const maxTrackMs = Math.min(durationSec * 1000 - 600, 180000);
   const searchMinBpm = options?.forcedBpm ? Math.max(50, winnerCoarse - 0.3) : Math.max(62, winnerCoarse - 3.2);
   const searchMaxBpm = options?.forcedBpm ? Math.min(240, winnerCoarse + 0.3) : Math.min(180, winnerCoarse + 3.2);
 
@@ -685,7 +709,7 @@ export function analyzeAudioAndGenerateCharts(
   }
 
   // Stage-2 micro refinement at 0.02 BPM
-  const fullTrackMs = Math.min(buffer.duration * 1000 - 600, 240000);
+  const fullTrackMs = Math.min(durationSec * 1000 - 600, 240000);
   const stage1Bpm = options?.forcedBpm ? options.forcedBpm : exactBpm;
   const stage1Phase = bestPhaseMs;
   let stage2Best = -1;
@@ -717,7 +741,7 @@ export function analyzeAudioAndGenerateCharts(
 
   const estimatedBpm = Math.round(exactBpm * 10) / 10;
   const beatMs = 60000 / exactBpm;
-  const songDurMs = buffer.duration * 1000;
+  const songDurMs = durationSec * 1000;
 
   // Local-tempo-adaptive Dynamic Programming Beat Tracker (Ellis 2007):
   // Measures local tempo in 3 overlapping windows across the song so live tempo shifts (e.g. 78 intro -> 81 climax) are never pulled off-beat!
@@ -896,7 +920,7 @@ export function analyzeAudioAndGenerateCharts(
           bestF = f;
         }
       }
-      let msHere = baseMs;
+      let msHere: number;
       if (bestV >= 1.05) {
         const l = flux[bestF - 1];
         const m = flux[bestF];
@@ -1036,8 +1060,6 @@ export function analyzeAudioAndGenerateCharts(
     activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.8)] : 0.7;
   const p80BarDrum =
     activeBarD.length > 0 ? activeBarD[Math.floor(activeBarD.length * 0.8)] : 0.0;
-  const p80BarKick =
-    activeBarK.length > 0 ? activeBarK[Math.floor(activeBarK.length * 0.8)] : 0.0;
   const p80BarRms =
     activeBarRms.length > 0 ? activeBarRms[Math.floor(activeBarRms.length * 0.8)] : p90Rms;
   const p80LowMid =
@@ -1435,7 +1457,6 @@ export function analyzeAudioAndGenerateCharts(
     }
 
     allProms.sort((a, b) => a - b);
-    const p50Prom = allProms.length > 0 ? allProms[Math.floor(allProms.length * 0.5)] : 0.6;
     const p75Prom = allProms.length > 0 ? allProms[Math.floor(allProms.length * 0.75)] : 0.9;
 
     const secPitchBounds = new Map<number, { min: number; max: number }>();
@@ -1506,7 +1527,7 @@ export function analyzeAudioAndGenerateCharts(
         const secProm = pCnt > 0 ? pSum / pCnt : slot.prominence;
         const blendedProm = slot.prominence * 0.68 + secProm * 0.32;
 
-        let keep = false;
+        let keep: boolean;
         if (slot.subIndex === 0) {
           if (diff === 'normal') {
             keep =
@@ -1599,7 +1620,7 @@ export function analyzeAudioAndGenerateCharts(
     let idCounter = 1;
     let prevLane: 0 | 1 | 2 | 3 = 0;
     let prevHand: 0 | 1 = 0;
-    let prevRole: OnsetRole = 'kick';
+
     let sameLaneStreak = 0;
     let lastLeftLane: 0 | 1 = 0;
     let lastRightLane: 2 | 3 = 3;
@@ -1644,7 +1665,6 @@ export function analyzeAudioAndGenerateCharts(
         const dtPrev = c.timeMs - prevTime;
         const dtNext = nextTime - c.timeMs;
         const pos = slotPosInBar(c);
-        const canDoubleTap = dtPrev >= 235 && sameLaneStreak < 2;
 
         const secIdx = Math.floor(barIdx / 4);
         const pBounds = secPitchBounds.get(secIdx) || { min: 0.25, max: 0.75 };
@@ -1707,7 +1727,6 @@ export function analyzeAudioAndGenerateCharts(
         sameLaneStreak = lane === prevLane ? sameLaneStreak + 1 : 1;
         prevHand = hand;
         prevLane = lane;
-        prevRole = c.role;
         colCounts[lane]++;
         if (hand === 0) lastLeftLane = lane as 0 | 1;
         else lastRightLane = lane as 2 | 3;

@@ -834,6 +834,17 @@ body,
   color: #cbd5e1;
 }
 
+.hold-break-line {
+  margin-top: 6px;
+  color: #ff9f43;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.hold-break-line strong {
+  font-size: 0.9rem;
+}
+
 .judge-breakdown {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

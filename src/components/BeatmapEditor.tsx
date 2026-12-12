@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import { BeatNote, Difficulty, NoteType, SongTrack } from '../types';
 import { audioEngine } from '../audio/audioEngine';
-import { analyzeAudioAndGenerateCharts } from '../audio/beatDetector';
+import { analyzeAudioBufferAsync } from '../audio/beatAnalysis';
+import { CURRENT_CHART_VERSION } from '../audio/beatDetector';
 import { DEFAULT_KEYBINDS, formatKeyLabel } from '../utils/keybinds';
+import { sanitizeNotes } from '../utils/songValidation';
 
 interface BeatmapEditorProps {
   song: SongTrack;
@@ -577,14 +579,14 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
   const handleAutoRegenerate = async (forcedBpm?: number, shiftHalfBeat?: boolean) => {
     setStatusMsg('Reanalisando frequências de áudio...');
     const buf = await audioEngine.prepareSongBuffer(song);
-    const analyzed = analyzeAudioAndGenerateCharts(buf, song.id, {
+    const analyzed = await analyzeAudioBufferAsync(buf, song.id, {
       forcedBpm,
       shiftHalfBeat,
     });
     setCustomBpm(analyzed.bpm);
     commitNotes(() => analyzed.charts[editDiff]);
     setStatusMsg(
-      `Auto-Beatmap v18 gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM${shiftHalfBeat ? ' +1/2' : ''}).`
+      `Auto-Beatmap v${CURRENT_CHART_VERSION} gerado: ${analyzed.charts[editDiff].length} notas (${analyzed.bpm} BPM${shiftHalfBeat ? ' +1/2' : ''}).`
     );
   };
 
@@ -607,11 +609,24 @@ export const BeatmapEditor: React.FC<BeatmapEditorProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result));
-        if (Array.isArray(parsed.notes)) {
-          commitNotes(() => parsed.notes);
-          setStatusMsg(`Importadas ${parsed.notes.length} notas do arquivo JSON!`);
+        const parsed = JSON.parse(String(reader.result)) as unknown;
+        const rawNotes =
+          typeof parsed === 'object' && parsed !== null && 'notes' in parsed
+            ? (parsed as { notes: unknown }).notes
+            : null;
+        if (!Array.isArray(rawNotes)) {
+          setStatusMsg('Arquivo JSON inválido: campo "notes" ausente.');
+          return;
         }
+        const safeNotes = sanitizeNotes(rawNotes, `${song.id}-${editDiff}-import`).filter(
+          (note) => note.timeMs <= durationMs
+        );
+        if (safeNotes.length === 0) {
+          setStatusMsg('Arquivo JSON inválido ou sem notas válidas.');
+          return;
+        }
+        commitNotes(() => safeNotes);
+        setStatusMsg(`Importadas ${safeNotes.length} notas do arquivo JSON!`);
       } catch {
         setStatusMsg('Arquivo JSON inválido.');
       }

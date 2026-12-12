@@ -1,7 +1,9 @@
 import type { SongTrack } from '../types.ts';
+import { sanitizeSongTrack } from './songValidation';
 
 const MAGIC = [0x44, 0x48, 0x34, 0x4b] as const; // "DH4K"
 const PACKAGE_VERSION = 1;
+const MAX_METADATA_BYTES = 32 * 1024 * 1024;
 
 export interface UnpackedSongPackage {
   track: SongTrack;
@@ -61,22 +63,30 @@ export function unpackSongPackage(buf: ArrayBuffer): UnpackedSongPackage {
   }
 
   const metaLen = view.getUint32(8, true);
-  if (12 + metaLen > buf.byteLength) {
+  if (metaLen <= 0 || metaLen > MAX_METADATA_BYTES || 12 + metaLen > buf.byteLength) {
     throw new Error('Pacote .dh4k corrompido.');
   }
 
   const metaBytes = new Uint8Array(buf, 12, metaLen);
-  const parsed = JSON.parse(new TextDecoder().decode(metaBytes)) as { track?: SongTrack };
-  if (!parsed?.track || !parsed.track.charts) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(metaBytes));
+  } catch {
     throw new Error('Metadados do pacote .dh4k inválidos.');
   }
+  if (typeof parsed !== 'object' || parsed === null || !('track' in parsed)) {
+    throw new Error('Metadados do pacote .dh4k inválidos.');
+  }
+
+  // Sanitizes ids/notes/colors so a malformed package can never crash the stage.
+  const track = sanitizeSongTrack((parsed as { track: unknown }).track);
 
   const audioOffset = 12 + metaLen;
   const audioData =
     audioOffset < buf.byteLength ? buf.slice(audioOffset) : null;
 
   return {
-    track: parsed.track,
+    track,
     audioData,
   };
 }

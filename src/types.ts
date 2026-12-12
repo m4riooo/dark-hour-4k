@@ -50,6 +50,8 @@ export interface PlayResult {
   avgTimingOffsetMs: number;
   theurgiesTriggered: number;
   shiftsTriggered: number;
+  /** Holds released after the halfway point: combo broken and points lost. */
+  holdBreaks?: number;
   cleared: boolean;
   noFailUsed?: boolean;
 }
