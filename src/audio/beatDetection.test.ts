@@ -67,6 +67,48 @@ function makeDrumLoop(): MonoPcm {
   return cachedPcm;
 }
 
+/**
+ * Slow ballad (78 BPM) built from soft fingerpicked tones only: no drum transients, exactly the
+ * case where a pure waveform-attack gate throws the riff away.
+ */
+function makeSoftBallad(): MonoPcm {
+  const sec = 24;
+  const total = Math.floor(SR * sec);
+  const samples = new Float32Array(total);
+  const balladBpm = 78;
+  const beat = 60 / balladBpm;
+  const eighth = beat / 2;
+  const chord = [220, 277.18, 329.63, 440, 329.63, 277.18];
+
+  const pluck = (startSec: number, freq: number, amp: number) => {
+    const start = Math.floor(startSec * SR);
+    const len = Math.floor(0.55 * SR);
+    for (let i = 0; i < len && start + i < total; i++) {
+      const t = i / SR;
+      const attack = Math.min(1, t / 0.03);
+      const env = attack * Math.exp(-t * 4.2);
+      const body =
+        Math.sin(2 * Math.PI * freq * t) * 0.72 + Math.sin(2 * Math.PI * freq * 2 * t) * 0.18;
+      samples[start + i] += body * env * amp;
+    }
+  };
+
+  const steps = Math.floor(sec / eighth);
+  for (let step = 0; step < steps; step++) {
+    const t = step * eighth;
+    const isBeat = step % 2 === 0;
+    pluck(t, chord[step % chord.length], isBeat ? 0.3 : 0.15);
+    if (isBeat) pluck(t, 55, 0.07);
+  }
+
+  let peak = 0.0001;
+  for (let i = 0; i < total; i++) peak = Math.max(peak, Math.abs(samples[i]));
+  const gain = 0.55 / peak;
+  for (let i = 0; i < total; i++) samples[i] *= gain;
+
+  return { samples, sampleRate: SR };
+}
+
 function fakeAudioBuffer(channels: Float32Array[], sampleRate: number, duration: number): AudioBuffer {
   return {
     sampleRate,
@@ -121,6 +163,29 @@ describe('beat detection', () => {
         if (note.type === 'hold') expect(note.durationMs).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('charts the soft fingerpicked riff of a slow ballad instead of only its transients', () => {
+    const { samples, sampleRate } = makeSoftBallad();
+    const result = analyzeMonoPcm(samples, sampleRate, 24, 'soft-ballad');
+    const notes = result.charts.hard;
+    const eighth = 60 / 78 / 2;
+
+    // Every 8th of the riff after the 2s warm-up should have a note close by.
+    const covered = [];
+    for (let t = 2000; t < 22000; t += eighth * 1000) {
+      covered.push(notes.some((n) => Math.abs(n.timeMs - t) <= 90));
+    }
+    const coverage = covered.filter(Boolean).length / covered.length;
+    const gaps = notes
+      .slice(1)
+      .map((note, i) => note.timeMs - notes[i].timeMs)
+      .sort((a, b) => a - b);
+    const medianGap = gaps[Math.floor(gaps.length / 2)];
+
+    // The riff is an 8th-note figure: a chart that only keeps quarters would double this gap.
+    expect(medianGap).toBeLessThan(520);
+    expect(coverage).toBeGreaterThan(0.75);
   });
 
   it('produces the same BPM through the synchronous AudioBuffer entry point', () => {

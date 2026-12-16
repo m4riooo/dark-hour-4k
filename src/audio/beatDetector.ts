@@ -1,7 +1,7 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 import { shapeDensity, type OffbeatBudgets } from './densityShape.ts';
 
-export const CURRENT_CHART_VERSION = 21;
+export const CURRENT_CHART_VERSION = 22;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -1516,10 +1516,17 @@ export function analyzeMonoPcm(
         const isStrongFg = slot.isDynamicSection
           ? slot.atkRel >= 0.38 || isStrongMelEntry
           : slot.atkRel >= 0.36 || (slot.fluxRel >= 0.54 && slot.prominence >= 0.72) || slot.drumSalience >= 1.25;
+        // Fingerpicked / legato material (ballad intros) barely dips the waveform envelope, so a
+        // pure transient test rejects valid plucks and the player taps notes the chart threw away.
+        // In slow songs a clear tonal entry counts as a foreground attack too.
+        const isMelodicPluck =
+          slowSong && !isChorusSection && slot.melSalience >= 1.2 && slot.prominence >= 1.2;
         // Reject faint sustain-decay rings / ghost bleed: dynamic sections require crisp waveform attack OR strong tonal note entry
-        const hasRealFgAttack = slot.isDynamicSection
-          ? slot.atkRel >= 0.34 || (normMel[slot.frameIdx] >= 8.2 && slot.melSalience >= 1.25)
-          : slot.atkRel >= 0.27 || slot.fluxRel >= 0.42 || slot.drumSalience >= 0.96;
+        const hasRealFgAttack =
+          isMelodicPluck ||
+          (slot.isDynamicSection
+            ? slot.atkRel >= 0.34 || (normMel[slot.frameIdx] >= 8.2 && slot.melSalience >= 1.25)
+            : slot.atkRel >= 0.27 || slot.fluxRel >= 0.42 || slot.drumSalience >= 0.96);
 
         // Prevent lonely orphaned 16th notes UNLESS it is a genuine loud syncopated double-hit
         if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth) && !isStrongFg) continue;
@@ -1612,16 +1619,26 @@ export function analyzeMonoPcm(
       }
     }
 
-    // ==================== PULSE-PRESERVING DENSITY (v20) ====================
+    // ==================== PULSE-PRESERVING DENSITY (v20/v22) ====================
     // A melodic intro (e.g. the 78 BPM guitar/piano figure of Dream On) must be charted:
     // pruning whole bars there starves the intro and stretches the survivors into holds,
     // so tapping along "does nothing". Instead, never drop the quarter-note pulse: only
     // ration the offbeats (8ths/16ths) by the bar's energy tier, keeping the loudest ones.
-    const budgets: Record<Difficulty, OffbeatBudgets> = {
-      normal: [3, 3, 3, 4],
-      hard: [2, 3, 4, 5],
-      merciless: [3, 4, 5, 6],
-    };
+    //
+    // Slow songs are the exception: their figuration *is* the 8th-note pulse (fingerpicked
+    // guitar arpeggios), so a tight quiet-tier budget silently eats a quarter of the riff and
+    // the player keeps tapping notes that were thrown away. Give quiet bars the full 8th grid.
+    const budgets: Record<Difficulty, OffbeatBudgets> = slowSong
+      ? {
+          normal: [4, 4, 4, 4],
+          hard: [4, 5, 5, 6],
+          merciless: [5, 5, 6, 6],
+        }
+      : {
+          normal: [3, 3, 3, 4],
+          hard: [2, 3, 4, 5],
+          merciless: [3, 4, 5, 6],
+        };
     const barTier = (barIndex: number): 0 | 1 | 2 | 3 => {
       const here = barEnergyArr[barIndex] ?? 0.5;
       const smooth =
