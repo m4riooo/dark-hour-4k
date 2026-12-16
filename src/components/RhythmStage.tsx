@@ -1591,6 +1591,50 @@ export const RhythmStage: React.FC<RhythmStageProps> = ({
               </label>
             </div>
 
+            <div className="setting-row" style={{ marginTop: 12 }}>
+              <span>
+                Sincronia das Notas ({settings.audioOffsetMs > 0 ? '+' : ''}
+                {settings.audioOffsetMs} ms)
+              </span>
+              <div className="diff-row" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="diff-pill"
+                  onClick={() =>
+                    onUpdateSettings({
+                      ...settings,
+                      audioOffsetMs: Math.max(-200, settings.audioOffsetMs - 10),
+                    })
+                  }
+                >
+                  −10 ms
+                </button>
+                <button
+                  type="button"
+                  className="diff-pill"
+                  onClick={() => onUpdateSettings({ ...settings, audioOffsetMs: 0 })}
+                >
+                  ZERAR
+                </button>
+                <button
+                  type="button"
+                  className="diff-pill"
+                  onClick={() =>
+                    onUpdateSettings({
+                      ...settings,
+                      audioOffsetMs: Math.min(250, settings.audioOffsetMs + 10),
+                    })
+                  }
+                >
+                  +10 ms
+                </button>
+              </div>
+              <p className="pause-hint">
+                Notas chegando ANTES do som da guitarra: use +10 ms. Chegando DEPOIS: use −10 ms.
+                Latência que o dispositivo já informa: {audioEngine.getLatencyCompensationMs()} ms.
+              </p>
+            </div>
+
             <div className="pause-actions">
               <button className="p3r-btn primary" onClick={togglePause}>
                 <Play size={18} /> CONTINUAR

@@ -506,6 +506,20 @@ class P3RAudioEngine {
     return this.getCurrentTimeSec() * 1000;
   }
 
+  /**
+   * How much the engine is already shifting the chart clock to compensate the device's output
+   * latency. Surfaced in the pause menu so players can sanity-check their own sync offset.
+   */
+  public getLatencyCompensationMs(): number {
+    if (!this.ctx) return 0;
+    const hwLat = Math.min(
+      0.25,
+      (this.ctx.baseLatency || 0) +
+        ((this.ctx as AudioContext & { outputLatency?: number }).outputLatency || 0)
+    );
+    return Math.round(hwLat * 1000);
+  }
+
   public getDurationSec(): number {
     return this.currentBuffer?.duration || 0;
   }
