@@ -1,7 +1,7 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 import { shapeDensity, type OffbeatBudgets } from './densityShape.ts';
 
-export const CURRENT_CHART_VERSION = 22;
+export const CURRENT_CHART_VERSION = 23;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -1158,7 +1158,10 @@ export function analyzeMonoPcm(
     let peakScore = -1;
     for (let f = fStart; f <= fEnd; f++) {
       if (isPeakFrame[f]) {
-        const sc = normFlux[f] * 0.72 + normMel[f] * 0.28;
+        // Prefer the peak closest to the slot: on dense arpeggios a wide window also catches the
+        // neighbour pluck's tail, and taking "the loudest anywhere in range" misplaces the note.
+        const off = Math.abs(f - targetF) / radF;
+        const sc = (normFlux[f] * 0.72 + normMel[f] * 0.28) * (1 - 0.45 * off);
         if (sc > peakScore) {
           peakScore = sc;
           peakF = f;
@@ -1339,6 +1342,11 @@ export function analyzeMonoPcm(
       useTriplet: boolean;
       allSlots: (GridSlot | null)[];
     }
+    // Slow ballads (Dream On, 78 BPM) phrase the figuration as 16th-note arpeggios: the plucks
+    // sit inside the beat, not only on it. Every difficulty needs those slots or the chart skips
+    // half of the riff and the player taps plucks the game never asks for.
+    const slowSong = beatMs >= 560;
+
     const bundles: BeatBundle[] = [];
     const secPosSums = new Map<number, Float32Array>();
     const secPosCounts = new Map<number, Uint16Array>();
@@ -1356,13 +1364,19 @@ export function analyzeMonoPcm(
 
       const qRad = Math.min(38, Math.round(span * 0.14));
       const eRad = Math.min(28, Math.round(span * 0.12));
-      const sRad = Math.min(18, Math.round(span * 0.08));
+      // On a ballad the 16th is often a hand-played, slightly late/early pluck (rolled chords),
+      // so the search window has to reach the real attack and then snap onto it.
+      const sRad = slowSong
+        ? Math.min(62, Math.round(span * 0.1))
+        : Math.min(18, Math.round(span * 0.08));
+      const tRad = Math.min(18, Math.round(span * 0.08));
+      const hasInnerSlots = diff === 'merciless' || slowSong;
       const sQuarter = evaluateSlot(b0, qRad, 0, beatInBar, barIndex);
       const sEighth = evaluateSlot(b0 + span * 0.5, eRad, 2, beatInBar, barIndex);
-      const s16a = diff === 'merciless' ? evaluateSlot(b0 + span * 0.25, sRad, 1, beatInBar, barIndex) : null;
-      const s16b = diff === 'merciless' ? evaluateSlot(b0 + span * 0.75, sRad, 3, beatInBar, barIndex) : null;
-      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, sRad, 4, beatInBar, barIndex) : null;
-      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, sRad, 5, beatInBar, barIndex) : null;
+      const s16a = hasInnerSlots ? evaluateSlot(b0 + span * 0.25, sRad, 1, beatInBar, barIndex) : null;
+      const s16b = hasInnerSlots ? evaluateSlot(b0 + span * 0.75, sRad, 3, beatInBar, barIndex) : null;
+      const sTripA = diff === 'merciless' ? evaluateSlot(b0 + span / 3, tRad, 4, beatInBar, barIndex) : null;
+      const sTripB = diff === 'merciless' ? evaluateSlot(b0 + (2 * span) / 3, tRad, 5, beatInBar, barIndex) : null;
 
       const barEnergy = barIndex < barEnergyArr.length ? barEnergyArr[barIndex] : 0.5;
       const straightScore = (s16a?.prominence ?? 0) + (s16b?.prominence ?? 0);
@@ -1376,7 +1390,9 @@ export function analyzeMonoPcm(
 
       const allSlots: (GridSlot | null)[] =
         diff === 'normal'
-          ? [sQuarter, sEighth]
+          ? slowSong
+            ? [sQuarter, s16a, sEighth, s16b]
+            : [sQuarter, sEighth]
           : useTriplet
           ? [sQuarter, sTripA, sTripB]
           : [sQuarter, s16a, sEighth, s16b];
@@ -1488,14 +1504,19 @@ export function analyzeMonoPcm(
 
     // Consistent 4-bar groove acceptance starting cleanly from firstActiveBar (supports melodic intros without skipping!)
     const chosen: GridSlot[] = [];
-    const minGapMs =
-      diff === 'normal'
-        ? Math.max(240, beatMs * 0.42)
+    // A ballad's arpeggio lives on the 16th grid, so the anti-clutter gap must fit inside it —
+    // otherwise the snap jitter makes every other 16th collide with its predecessor and vanish.
+    const minGapMs = slowSong
+      ? diff === 'normal'
+        ? Math.max(150, beatMs * 0.2)
         : diff === 'hard'
-        ? Math.max(145, beatMs * 0.25)
-        : Math.max(100, Math.min(108, beatMs * 0.14));
-    // Slow ballads (Dream On, 78 BPM) tolerate 8th-note motion even on Normal.
-    const slowSong = beatMs >= 560;
+        ? Math.max(130, beatMs * 0.17)
+        : Math.max(100, Math.min(108, beatMs * 0.14))
+      : diff === 'normal'
+      ? Math.max(240, beatMs * 0.42)
+      : diff === 'hard'
+      ? Math.max(145, beatMs * 0.25)
+      : Math.max(100, Math.min(108, beatMs * 0.14));
     let lastTimeMs = 0;
 
     for (const bun of bundles) {
@@ -1511,6 +1532,23 @@ export function analyzeMonoPcm(
         if (slot.timeMs - lastTimeMs < minGapMs) continue;
         if (slot.timeMs > songDurMs - 7000 && frameRms[slot.frameIdx] < Math.max(silenceFloor * 2.0, p90Rms * 0.18)) continue;
 
+        // Ballad arpeggios put 3-4 plucks inside a single beat. Denser material lifts the local
+        // flux mean, so every pluck's absolute prominence collapses and the calibrated gates
+        // start rejecting real notes. In slow non-chorus bars also judge a pluck against its own
+        // beat: a pluck that is a decent share of the beat's strongest attack is a real note.
+        const beatPeakProm = Math.max(
+          bun.sQuarter?.prominence ?? 0,
+          bun.s16a?.prominence ?? 0,
+          bun.sEighth?.prominence ?? 0,
+          bun.s16b?.prominence ?? 0,
+          bun.sTripA?.prominence ?? 0,
+          bun.sTripB?.prominence ?? 0
+        );
+        const beatShare = beatPeakProm > 0 ? slot.prominence / beatPeakProm : 1;
+        const arpeggioBeat = slowSong && !isChorusSection && beatPeakProm >= 2.2;
+        const shareGate = diff === 'normal' ? 0.6 : diff === 'hard' ? 0.45 : 0.33;
+        const isArpeggioPluck = arpeggioBeat && beatShare >= shareGate;
+
         const isStrongMelEntry =
           normMel[slot.frameIdx] >= 10.0 && slot.melSalience >= 1.45 && slot.prominence >= 0.48;
         const isStrongFg = slot.isDynamicSection
@@ -1523,14 +1561,16 @@ export function analyzeMonoPcm(
           slowSong && !isChorusSection && slot.melSalience >= 1.2 && slot.prominence >= 1.2;
         // Reject faint sustain-decay rings / ghost bleed: dynamic sections require crisp waveform attack OR strong tonal note entry
         const hasRealFgAttack =
+          isArpeggioPluck ||
           isMelodicPluck ||
           (slot.isDynamicSection
             ? slot.atkRel >= 0.34 || (normMel[slot.frameIdx] >= 8.2 && slot.melSalience >= 1.25)
             : slot.atkRel >= 0.27 || slot.fluxRel >= 0.42 || slot.drumSalience >= 0.96);
 
         // Prevent lonely orphaned 16th notes UNLESS it is a genuine loud syncopated double-hit
-        if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth) && !isStrongFg) continue;
-        if (slot.subIndex === 3 && !bun.sEighth && !isStrongFg) continue;
+        if (slot.subIndex === 1 && !(bun.sQuarter && bun.sEighth) && !isStrongFg && !isArpeggioPluck)
+          continue;
+        if (slot.subIndex === 3 && !bun.sEighth && !isStrongFg && !isArpeggioPluck) continue;
 
         const secIdx = Math.floor(slot.barIndex / 4);
         const p = slotPosInBar(slot);
@@ -1562,13 +1602,14 @@ export function analyzeMonoPcm(
             // figures: chart them, otherwise the player taps notes the chart skipped.
             keep =
               hasRealFgAttack &&
-              (isChorusSection
-                ? normFlux[slot.frameIdx] >= 1.85 &&
-                  slot.rmsRatio >= 0.42 &&
-                  blendedProm >= Math.max(p75Prom * 1.15, 1.1)
-                : slowSong &&
-                  slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
-                  (slot.melSalience >= 1.02 || slot.drumSalience >= 0.95));
+              (isArpeggioPluck ||
+                (isChorusSection
+                  ? normFlux[slot.frameIdx] >= 1.85 &&
+                    slot.rmsRatio >= 0.42 &&
+                    blendedProm >= Math.max(p75Prom * 1.15, 1.1)
+                  : slowSong &&
+                    slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
+                    (slot.melSalience >= 1.02 || slot.drumSalience >= 0.95)));
           } else if (diff === 'hard') {
             if (isChorusSection) {
               keep =
@@ -1579,8 +1620,9 @@ export function analyzeMonoPcm(
             } else {
               keep =
                 hasRealFgAttack &&
-                slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
-                (slot.melSalience >= 1.14 || slot.drumSalience >= 1.2);
+                (isArpeggioPluck ||
+                  (slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
+                    (slot.melSalience >= 1.14 || slot.drumSalience >= 1.2)));
             }
           } else {
             // Merciless: drop weak sustain rings cleanly, keep all crisp melodic/drum 8ths!
@@ -1593,23 +1635,36 @@ export function analyzeMonoPcm(
             } else {
               keep =
                 hasRealFgAttack &&
-                (isStrongFg ||
+                (isArpeggioPluck ||
+                  isStrongFg ||
                   (slot.prominence >= (isQuietSection ? 0.7 : 0.64) &&
                     (slot.melSalience >= 1.06 || slot.drumSalience >= 1.1)));
             }
           }
         } else {
-          // 1/16 or triplet or syncopated hits (Merciless): chorus fills + standout loud intro/verse double-strikes!
-          keep =
-            hasRealFgAttack &&
-            (isChorusSection
-              ? (hasEighthHit || slot.subIndex === 3) &&
-                slot.prominence >= 0.76 &&
-                blendedProm >= 0.72 &&
-                slot.rmsRatio >= 0.28
-              : slot.atkRel >= 0.38 &&
-                slot.prominence >= 0.42 &&
-                !isHiHatFrame[slot.frameIdx]);
+          // 1/16, triplet or off-grid syncopated hit: chorus fills, or the inner plucks of a
+          // ballad arpeggio (a rolled chord puts 2-4 attacks inside every beat).
+          if (isChorusSection) {
+            keep =
+              hasRealFgAttack &&
+              (hasEighthHit || slot.subIndex === 3) &&
+              slot.prominence >= 0.76 &&
+              blendedProm >= 0.72 &&
+              slot.rmsRatio >= 0.28;
+          } else if (slowSong && (slot.subIndex === 1 || slot.subIndex === 3)) {
+            // Each difficulty takes a different share of the arpeggio instead of dropping it.
+            const innerGate = diff === 'normal' ? 0.66 : diff === 'hard' ? 0.5 : 0.4;
+            keep =
+              hasRealFgAttack &&
+              (isArpeggioPluck || slot.prominence >= innerGate) &&
+              !isHiHatFrame[slot.frameIdx];
+          } else {
+            keep =
+              hasRealFgAttack &&
+              slot.atkRel >= 0.38 &&
+              slot.prominence >= 0.42 &&
+              !isHiHatFrame[slot.frameIdx];
+          }
         }
 
         if (keep) {
@@ -1625,14 +1680,15 @@ export function analyzeMonoPcm(
     // so tapping along "does nothing". Instead, never drop the quarter-note pulse: only
     // ration the offbeats (8ths/16ths) by the bar's energy tier, keeping the loudest ones.
     //
-    // Slow songs are the exception: their figuration *is* the 8th-note pulse (fingerpicked
-    // guitar arpeggios), so a tight quiet-tier budget silently eats a quarter of the riff and
-    // the player keeps tapping notes that were thrown away. Give quiet bars the full 8th grid.
+    // Slow songs are the exception: their figuration *is* the 8th/16th-note pulse (fingerpicked
+    // guitar arpeggios), so a quiet-tier budget silently eats a quarter of the riff and the
+    // player keeps tapping notes that were thrown away. There the offbeats are the melody, not
+    // decoration: the per-slot attack gates already reject sustain rings, so do not ration them.
     const budgets: Record<Difficulty, OffbeatBudgets> = slowSong
       ? {
-          normal: [4, 4, 4, 4],
-          hard: [4, 5, 5, 6],
-          merciless: [5, 5, 6, 6],
+          normal: [10, 10, 10, 10],
+          hard: [12, 12, 12, 12],
+          merciless: [12, 12, 12, 12],
         }
       : {
           normal: [3, 3, 3, 4],

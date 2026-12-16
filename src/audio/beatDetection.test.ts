@@ -75,8 +75,7 @@ function makeSoftBallad(): MonoPcm {
   const sec = 24;
   const total = Math.floor(SR * sec);
   const samples = new Float32Array(total);
-  const balladBpm = 78;
-  const beat = 60 / balladBpm;
+  const beat = 60 / 78;
   const eighth = beat / 2;
   const chord = [220, 277.18, 329.63, 440, 329.63, 277.18];
 
@@ -99,6 +98,53 @@ function makeSoftBallad(): MonoPcm {
     const isBeat = step % 2 === 0;
     pluck(t, chord[step % chord.length], isBeat ? 0.3 : 0.15);
     if (isBeat) pluck(t, 55, 0.07);
+  }
+
+  let peak = 0.0001;
+  for (let i = 0; i < total; i++) peak = Math.max(peak, Math.abs(samples[i]));
+  const gain = 0.55 / peak;
+  for (let i = 0; i < total; i++) samples[i] *= gain;
+
+  return { samples, sampleRate: SR };
+}
+
+/** Where the arpeggio generator puts its plucks, as a fraction of the beat. */
+const ARPEGGIO_OFFSETS = [0, 0.3, 0.5, 0.68];
+
+/**
+ * The Dream On intro shape: an accented thumb on every beat (which is what fixes the 78 BPM
+ * pulse) plus softer rolled plucks inside the beat, two of them deliberately off the 16th grid.
+ */
+function makeBalladArpeggio(): MonoPcm {
+  const sec = 24;
+  const total = Math.floor(SR * sec);
+  const samples = new Float32Array(total);
+  const beat = 60 / 78;
+  const chord = [146.83, 220, 293.66, 392];
+  const amps = [0.3, 0.24, 0.26, 0.22];
+
+  const pluck = (startSec: number, freq: number, amp: number) => {
+    const start = Math.floor(startSec * SR);
+    const len = Math.floor(0.4 * SR);
+    for (let i = 0; i < len && start + i < total; i++) {
+      const t = i / SR;
+      const attack = Math.min(1, t / 0.03);
+      const env = attack * Math.exp(-t * 5.5);
+      const body =
+        Math.sin(2 * Math.PI * freq * t) * 0.72 +
+        Math.sin(2 * Math.PI * freq * 2 * t) * 0.2 +
+        Math.sin(2 * Math.PI * freq * 3 * t) * 0.08;
+      samples[start + i] += body * env * amp;
+    }
+  };
+
+  const beats = Math.floor(sec / beat);
+  for (let b = 0; b < beats; b++) {
+    for (let k = 0; k < ARPEGGIO_OFFSETS.length; k++) {
+      const start = (b + ARPEGGIO_OFFSETS[k]) * beat;
+      pluck(start, chord[k], amps[k]);
+      if (k === 0) pluck(start, 73.42, 0.1);
+    }
   }
 
   let peak = 0.0001;
@@ -186,6 +232,36 @@ describe('beat detection', () => {
     // The riff is an 8th-note figure: a chart that only keeps quarters would double this gap.
     expect(medianGap).toBeLessThan(520);
     expect(coverage).toBeGreaterThan(0.75);
+  });
+
+  it('charts the off-grid plucks inside the beat of a ballad arpeggio', () => {
+    const { samples, sampleRate } = makeBalladArpeggio();
+    const result = analyzeMonoPcm(samples, sampleRate, 24, 'ballad-arpeggio');
+    const beat = 60 / 78;
+    const plucks: number[] = [];
+    for (let b = 0; b * beat * 1000 < 22000; b++) {
+      for (const o of ARPEGGIO_OFFSETS) {
+        const t = (b + o) * beat * 1000;
+        if (t >= 2000 && t < 22000) plucks.push(t);
+      }
+    }
+
+    const coverageOf = (notes: { timeMs: number }[]) =>
+      plucks.filter((t) => notes.some((n) => Math.abs(n.timeMs - t) <= 70)).length / plucks.length;
+    const hard = result.charts.hard;
+    const gaps = hard
+      .slice(1)
+      .map((note, i) => note.timeMs - hard[i].timeMs)
+      .sort((a, b) => a - b);
+    const medianGap = gaps[Math.floor(gaps.length / 2)];
+
+    // The figure is a 16th-note arpeggio: keeping only 8ths doubles the gap and leaves the plucks
+    // at 0.30 / 0.68 of the beat with nothing to tap.
+    expect(medianGap).toBeLessThan(300);
+    expect(coverageOf(hard)).toBeGreaterThan(0.6);
+    // Every difficulty has to follow the figure — else "joguei em todos e deu o mesmo".
+    expect(coverageOf(result.charts.normal)).toBeGreaterThan(0.45);
+    expect(coverageOf(result.charts.merciless)).toBeGreaterThan(0.6);
   });
 
   it('produces the same BPM through the synchronous AudioBuffer entry point', () => {
