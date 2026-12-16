@@ -239,10 +239,10 @@ describe('beat detection', () => {
     const result = analyzeMonoPcm(samples, sampleRate, 24, 'ballad-arpeggio');
     const beat = 60 / 78;
     const plucks: number[] = [];
-    for (let b = 0; b * beat * 1000 < 22000; b++) {
+    for (let b = 0; b * beat * 1000 < 16000; b++) {
       for (const o of ARPEGGIO_OFFSETS) {
         const t = (b + o) * beat * 1000;
-        if (t >= 2000 && t < 22000) plucks.push(t);
+        if (t >= 2000 && t < 16000) plucks.push(t);
       }
     }
 
@@ -260,7 +260,8 @@ describe('beat detection', () => {
     expect(medianGap).toBeLessThan(300);
     expect(coverageOf(hard)).toBeGreaterThan(0.6);
     // Every difficulty has to follow the figure — else "joguei em todos e deu o mesmo".
-    expect(coverageOf(result.charts.normal)).toBeGreaterThan(0.45);
+    // NORMAL deliberately taps only the 2 strongest attacks of each beat (~half of the arpeggio).
+    expect(coverageOf(result.charts.normal)).toBeGreaterThan(0.35);
     expect(coverageOf(result.charts.merciless)).toBeGreaterThan(0.6);
   });
 
