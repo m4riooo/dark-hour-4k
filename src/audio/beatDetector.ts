@@ -1,6 +1,7 @@
 import type { BeatNote, Difficulty } from '../types.ts';
+import { shapeDensity, type OffbeatBudgets } from './densityShape.ts';
 
-export const CURRENT_CHART_VERSION = 19;
+export const CURRENT_CHART_VERSION = 21;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -1493,6 +1494,8 @@ export function analyzeMonoPcm(
         : diff === 'hard'
         ? Math.max(145, beatMs * 0.25)
         : Math.max(100, Math.min(108, beatMs * 0.14));
+    // Slow ballads (Dream On, 78 BPM) tolerate 8th-note motion even on Normal.
+    const slowSong = beatMs >= 560;
     let lastTimeMs = 0;
 
     for (const bun of bundles) {
@@ -1548,12 +1551,17 @@ export function analyzeMonoPcm(
           }
         } else if (slot.subIndex === 2) {
           if (diff === 'normal') {
+            // Slow melodic intros/verses (<= ~107 BPM) expose clear 8th-note guitar/piano
+            // figures: chart them, otherwise the player taps notes the chart skipped.
             keep =
               hasRealFgAttack &&
-              isChorusSection &&
-              normFlux[slot.frameIdx] >= 1.85 &&
-              slot.rmsRatio >= 0.42 &&
-              blendedProm >= Math.max(p75Prom * 1.15, 1.1);
+              (isChorusSection
+                ? normFlux[slot.frameIdx] >= 1.85 &&
+                  slot.rmsRatio >= 0.42 &&
+                  blendedProm >= Math.max(p75Prom * 1.15, 1.1)
+                : slowSong &&
+                  slot.prominence >= (isQuietSection ? 0.8 : 0.72) &&
+                  (slot.melSalience >= 1.02 || slot.drumSalience >= 0.95));
           } else if (diff === 'hard') {
             if (isChorusSection) {
               keep =
@@ -1604,17 +1612,16 @@ export function analyzeMonoPcm(
       }
     }
 
-    // ==================== ENERGY-SHAPED DENSITY (v19) ====================
-    // Slow ballads (e.g. 78 BPM piano intros) expose far more audible attacks than a
-    // playable chart should use, and the raw gate below keeps density almost flat from
-    // intro to climax. Cap every bar by its energy tier so quiet sections keep a sparse,
-    // beat-anchored backbone while choruses stay busy: the chart breathes with the song.
-    const tierBudgets: Record<Difficulty, [number, number, number, number]> = {
-      normal: [2, 2, 3, 4],
-      hard: [3, 4, 5, 6],
-      merciless: [4, 5, 6, 7],
+    // ==================== PULSE-PRESERVING DENSITY (v20) ====================
+    // A melodic intro (e.g. the 78 BPM guitar/piano figure of Dream On) must be charted:
+    // pruning whole bars there starves the intro and stretches the survivors into holds,
+    // so tapping along "does nothing". Instead, never drop the quarter-note pulse: only
+    // ration the offbeats (8ths/16ths) by the bar's energy tier, keeping the loudest ones.
+    const budgets: Record<Difficulty, OffbeatBudgets> = {
+      normal: [3, 3, 3, 4],
+      hard: [2, 3, 4, 5],
+      merciless: [3, 4, 5, 6],
     };
-    const budgets = tierBudgets[diff];
     const barTier = (barIndex: number): 0 | 1 | 2 | 3 => {
       const here = barEnergyArr[barIndex] ?? 0.5;
       const smooth =
@@ -1627,35 +1634,7 @@ export function analyzeMonoPcm(
       if (smooth < p65BarEnergy) return 2;
       return 3;
     };
-    const slotPriority = (s: GridSlot): number => {
-      let score = s.prominence;
-      if (s.subIndex === 0) score += 0.55; // quarter-note pulse is the chart's skeleton
-      if (s.isDownbeat) score += 0.35;
-      if (s.beatInBar === 2) score += 0.1;
-      if (s.role !== 'melody') score += 0.15;
-      if (s.drumSalience >= 1.05) score += 0.18;
-      return score;
-    };
-    const slotsByBar = new Map<number, GridSlot[]>();
-    for (const s of chosen) {
-      const list = slotsByBar.get(s.barIndex);
-      if (list) list.push(s);
-      else slotsByBar.set(s.barIndex, [s]);
-    }
-    const shaped: GridSlot[] = [];
-    for (const [barIndex, slots] of slotsByBar) {
-      const cap = budgets[barTier(barIndex)];
-      if (slots.length > cap) {
-        const ranked = slots.slice().sort((a, b) => slotPriority(b) - slotPriority(a));
-        const keep = new Set(ranked.slice(0, Math.max(1, Math.floor(cap))));
-        // The bar's downbeat anchors the phrase: never trade it for a busier neighbour.
-        for (const s of slots) if (s.isDownbeat) keep.add(s);
-        for (const s of slots) if (keep.has(s)) shaped.push(s);
-      } else {
-        for (const s of slots) shaped.push(s);
-      }
-    }
-    shaped.sort((a, b) => a.timeMs - b.timeMs);
+    const shaped = shapeDensity(chosen, barTier, budgets[diff]);
     chosen.length = 0;
     chosen.push(...shaped);
 
