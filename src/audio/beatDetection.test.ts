@@ -67,6 +67,20 @@ function makeDrumLoop(): MonoPcm {
   return cachedPcm;
 }
 
+/** Same groove with a quiet first 16s and a loud 24s section to exercise density shaping. */
+function makeDynamicLoop(): MonoPcm {
+  const quietSec = 16;
+  const total = Math.floor(SR * (quietSec + 24));
+  const base = makeDrumLoop().samples;
+  const samples = new Float32Array(total);
+  const quietLen = Math.floor(SR * quietSec);
+  for (let i = 0; i < total; i++) {
+    const value = base[i % base.length];
+    samples[i] = i < quietLen ? value * 0.22 : value;
+  }
+  return { samples, sampleRate: SR };
+}
+
 function fakeAudioBuffer(channels: Float32Array[], sampleRate: number, duration: number): AudioBuffer {
   return {
     sampleRate,
@@ -121,6 +135,22 @@ describe('beat detection', () => {
         if (note.type === 'hold') expect(note.durationMs).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('shapes density with the song energy instead of charting flat from intro to chorus', () => {
+    const { samples, sampleRate } = makeDynamicLoop();
+    const result = analyzeMonoPcm(samples, sampleRate, 40, 'dynamic-track');
+    const notes = result.charts.hard;
+
+    const quiet = notes.filter((note) => note.timeMs < 16000 - 600);
+    const loud = notes.filter((note) => note.timeMs >= 16000 + 600);
+    const quietPerSec = quiet.length / 15.4;
+    const loudPerSec = loud.length / 23.4;
+
+    expect(quietPerSec).toBeGreaterThan(0);
+    // v19 density shaping: the loud half must chart at least ~35% more notes per second
+    // than the quiet intro (v18 produced almost the same density in both).
+    expect(loudPerSec).toBeGreaterThan(quietPerSec * 1.35);
   });
 
   it('produces the same BPM through the synchronous AudioBuffer entry point', () => {

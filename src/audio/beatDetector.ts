@@ -1,6 +1,6 @@
 import type { BeatNote, Difficulty } from '../types.ts';
 
-export const CURRENT_CHART_VERSION = 18;
+export const CURRENT_CHART_VERSION = 19;
 
 export interface AnalyzedAudioResult {
   bpm: number;
@@ -1052,6 +1052,8 @@ export function analyzeMonoPcm(
   activeBarK.sort((a, b) => a - b);
   activeBarRms.sort((a, b) => a - b);
   activeBarLowMid.sort((a, b) => a - b);
+  const p20BarEnergy =
+    activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.2)] : 0.3;
   const p38BarEnergy =
     activeBarE.length > 0 ? activeBarE[Math.floor(activeBarE.length * 0.38)] : 0.42;
   const p65BarEnergy =
@@ -1601,6 +1603,61 @@ export function analyzeMonoPcm(
         }
       }
     }
+
+    // ==================== ENERGY-SHAPED DENSITY (v19) ====================
+    // Slow ballads (e.g. 78 BPM piano intros) expose far more audible attacks than a
+    // playable chart should use, and the raw gate below keeps density almost flat from
+    // intro to climax. Cap every bar by its energy tier so quiet sections keep a sparse,
+    // beat-anchored backbone while choruses stay busy: the chart breathes with the song.
+    const tierBudgets: Record<Difficulty, [number, number, number, number]> = {
+      normal: [2, 2, 3, 4],
+      hard: [3, 4, 5, 6],
+      merciless: [4, 5, 6, 7],
+    };
+    const budgets = tierBudgets[diff];
+    const barTier = (barIndex: number): 0 | 1 | 2 | 3 => {
+      const here = barEnergyArr[barIndex] ?? 0.5;
+      const smooth =
+        (here * 2 +
+          (barEnergyArr[barIndex - 1] ?? here) +
+          (barEnergyArr[barIndex + 1] ?? here)) /
+        4;
+      if (smooth < p20BarEnergy) return 0;
+      if (smooth < p38BarEnergy) return 1;
+      if (smooth < p65BarEnergy) return 2;
+      return 3;
+    };
+    const slotPriority = (s: GridSlot): number => {
+      let score = s.prominence;
+      if (s.subIndex === 0) score += 0.55; // quarter-note pulse is the chart's skeleton
+      if (s.isDownbeat) score += 0.35;
+      if (s.beatInBar === 2) score += 0.1;
+      if (s.role !== 'melody') score += 0.15;
+      if (s.drumSalience >= 1.05) score += 0.18;
+      return score;
+    };
+    const slotsByBar = new Map<number, GridSlot[]>();
+    for (const s of chosen) {
+      const list = slotsByBar.get(s.barIndex);
+      if (list) list.push(s);
+      else slotsByBar.set(s.barIndex, [s]);
+    }
+    const shaped: GridSlot[] = [];
+    for (const [barIndex, slots] of slotsByBar) {
+      const cap = budgets[barTier(barIndex)];
+      if (slots.length > cap) {
+        const ranked = slots.slice().sort((a, b) => slotPriority(b) - slotPriority(a));
+        const keep = new Set(ranked.slice(0, Math.max(1, Math.floor(cap))));
+        // The bar's downbeat anchors the phrase: never trade it for a busier neighbour.
+        for (const s of slots) if (s.isDownbeat) keep.add(s);
+        for (const s of slots) if (keep.has(s)) shaped.push(s);
+      } else {
+        for (const s of slots) shaped.push(s);
+      }
+    }
+    shaped.sort((a, b) => a.timeMs - b.timeMs);
+    chosen.length = 0;
+    chosen.push(...shaped);
 
     // ==================== UNIFIED DRUM + MELODY GRAMMAR & 2-BAR HOOK ECHO ====================
     const barGroups: { barIndex: number; slots: GridSlot[]; mask: number }[] = [];
